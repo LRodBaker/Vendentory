@@ -3670,6 +3670,12 @@ function renderPL() {
   checkPurFlags();
 }
 
+function purchaseLineNetTotal(l){
+  const gross = parseFloat(l?.total) || 0;
+  const dp = Math.max(0, Math.min(100, parseFloat(l?.discount_percent) || 0));
+  return gross * (1 - dp / 100);
+}
+
 function selPP(i,pid){
   const p=AP.find(x=>x.product_id===pid);if(!p)return;
   // Warn if this product is inactive (e.g. selected via AI Import Receipt)
@@ -3686,7 +3692,7 @@ function selPP(i,pid){
   PL[i]._upc=upc;
   PL[i].cost_per_case=PL[i].cost_per_case||0;
   PL[i].total=PL[i].cost_per_case*PL[i].cases;
-  PL[i].unit_cost=PL[i].units>0?PL[i].total/PL[i].units:0;
+  PL[i].unit_cost=PL[i].units>0?purchaseLineNetTotal(PL[i])/PL[i].units:0;
 
   // ── Auto-alias: if this line came from an AI import with a different description,
   // offer to save that receipt description as a permanent alias on this product.
@@ -3789,18 +3795,18 @@ function updPL(i,f,v){
     // Recalculate units from cases × upc, then derive unit_cost
     PL[i].units = PL[i].cases * upc;
     PL[i].total = PL[i].cost_per_case * PL[i].cases;
-    PL[i].unit_cost = PL[i].units > 0 ? PL[i].total / PL[i].units : 0;
+    PL[i].unit_cost = PL[i].units > 0 ? purchaseLineNetTotal(PL[i]) / PL[i].units : 0;
 
   } else if(f==='cost_per_case'){
     // Ensure units is set before computing unit_cost
     if(!PL[i].units && PL[i].cases) PL[i].units = PL[i].cases * upc;
     PL[i].total = PL[i].cost_per_case * PL[i].cases;
-    PL[i].unit_cost = PL[i].units > 0 ? PL[i].total / PL[i].units : 0;
+    PL[i].unit_cost = PL[i].units > 0 ? purchaseLineNetTotal(PL[i]) / PL[i].units : 0;
 
   } else if(f==='units'){
     // User typed units directly — recompute total then unit_cost
     PL[i].total = PL[i].cost_per_case * PL[i].cases;
-    PL[i].unit_cost = PL[i].units > 0 ? PL[i].total / PL[i].units : 0;
+    PL[i].unit_cost = PL[i].units > 0 ? purchaseLineNetTotal(PL[i]) / PL[i].units : 0;
 
   } else if(f==='unit_cost'){
     // User typed unit_cost directly — back-calculate total and cost_per_case
@@ -4282,6 +4288,14 @@ async function strDoPost(closeOrder) {
       // units on the pack instead of exploding them into the components that sell.
       if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links for a line \u2014 receipt cancelled so units are not posted to the wrong product. Try again.','err'); return; }
       const comps = await compResp.json();
+      const lineProd = AP.find(p=>p.id===l.product_id||p.product_id===l.product_id);
+      if(!comps.length && (lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')){
+        hideL(); toast('⛔ Bulk/variety product “'+(lineProd?.name||l.product_id)+'” has no component setup. Receipt cancelled before inventory could post to the pack record.','err'); return;
+      }
+      const expectedPackQty=(lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')?(parseInt(lineProd?._qty_per_pack)||0):0;
+      if(expectedPackQty>0 && Math.abs((parseFloat(l.units_per_case)||0)-expectedPackQty)>0.001){
+        hideL(); toast('⛔ Pack quantity mismatch for “'+(lineProd?.name||l.product_id)+'”: purchase line says '+l.units_per_case+' units/case but product setup says '+expectedPackQty+'. Edit the purchase line before receiving.','err'); return;
+      }
 
       if(comps.length){
         // Variety/bulk pack — distribute units proportionally across components
@@ -4447,6 +4461,15 @@ async function markPurReceived(id){
       const compResp=await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack',{headers:wh});
       if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links for a line \u2014 receipt cancelled so units are not posted to the wrong product. Try again.','err'); return; }
       const comps=await compResp.json();
+      const lineProd=AP.find(p=>p.id===l.product_id||p.product_id===l.product_id);
+      if(!comps.length && (lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')){
+        hideL(); toast('⛔ Bulk/variety product “'+(lineProd?.name||l.product_id)+'” has no component setup. Receipt cancelled before inventory could post to the pack record.','err'); return;
+      }
+      const expectedPackQty=(lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')?(parseInt(lineProd?._qty_per_pack)||0):0;
+      const storedUnitsPerCase=(parseFloat(l.cases)||0)>0?(parseFloat(l.units_received)||0)/(parseFloat(l.cases)||1):0;
+      if(expectedPackQty>0 && Math.abs(storedUnitsPerCase-expectedPackQty)>0.001){
+        hideL(); toast('⛔ Pack quantity mismatch for “'+(lineProd?.name||l.product_id)+'”: purchase line says '+storedUnitsPerCase+' units/case but product setup says '+expectedPackQty+'. Edit the purchase line before receiving.','err'); return;
+      }
       if(comps.length){
         const tip=comps.reduce((s,x)=>s+x.qty_per_pack,0);
         for(const c of comps){
@@ -4813,18 +4836,31 @@ function checkPurFlags() {
     // Clear previous flags
     l._costFlag = '';
 
-    // Math check — unit_cost × units must equal total (within $0.02)
-    if(l.units > 0 && l.unit_cost > 0 && l.total > 0) {
-      const mathCheck = Math.abs((l.unit_cost * l.units) - l.total);
+    const prod = l.product_id ? AP.find(p => p.id === l.product_id || p.product_id === l.product_id) : null;
+    const isPack = !!(prod && (prod.product_type === 'bulk' || prod.product_type === 'variety'));
+    const packQty = isPack ? (parseInt(prod._qty_per_pack) || 0) : 0;
+
+    // Bulk/variety safety: component relationships are authoritative. Never fall back to 1 unit.
+    if(isPack && packQty <= 0) {
+      l._costFlag = `Bulk/variety product has no component setup — link its base product(s) before saving or receiving`;
+      blockCount++;
+    } else if(isPack && l.cases > 0 && Math.abs((parseFloat(l.units)||0) - (parseFloat(l.cases)||0) * packQty) > 0.001) {
+      l._costFlag = `Pack quantity mismatch: ${l.cases} case(s) should equal ${(parseFloat(l.cases)||0) * packQty} units from the component setup, but this line shows ${l.units} — reselect the product or correct the cases`;
+      blockCount++;
+    }
+
+    // Math check — unit_cost × units must equal net product cost after any line-specific discount.
+    if(!l._costFlag && l.units > 0 && l.unit_cost > 0 && l.total > 0) {
+      const netTotal = purchaseLineNetTotal(l);
+      const mathCheck = Math.abs((l.unit_cost * l.units) - netTotal);
       if(mathCheck > 0.02) {
-        l._costFlag = `Math error: ${l.units} units × $${l.unit_cost.toFixed(4)}/unit = $${(l.unit_cost*l.units).toFixed(2)} but total shows $${l.total.toFixed(2)} — fix cases, cost/case, or units`;
+        l._costFlag = `Math error: ${l.units} units × $${l.unit_cost.toFixed(4)}/unit = $${(l.unit_cost*l.units).toFixed(2)} but net product cost is $${netTotal.toFixed(2)} — fix cases, cost/case, units, or discount`;
         blockCount++;
       }
     }
 
     // WAC check — only for individual matched products with history
     if(!l._needsWAC && l.product_id && l.unit_cost > 0) {
-      const prod = AP.find(p => p.id === l.product_id || p.product_id === l.product_id);
       const isIndividual = !prod || prod.product_type === 'individual';
       const wac = isIndividual ? (parseFloat(prod?.average_cost) || 0) : 0;
       if(wac > 0) {
@@ -5340,6 +5376,7 @@ async function editPurchase(id) {
       units:         l.units_received,
       unit_cost:     l.unit_cost,
       total:         l.line_total,
+      discount_percent: parseFloat(l.discount_percent) || 0,
       _upc:          upc
     };
   });
@@ -5584,7 +5621,9 @@ async function savePur() {
   // snapshot and the field is never sent.
   const lineRows = vl.map(l=>{
     const row = {purchase_id:purId,product_id:l.product_id,cases:l.cases,cost_per_case:l.cost_per_case,units_received:l.units,unit_cost:l.unit_cost,line_total:l.total};
-    if(spDiscByProduct && Object.prototype.hasOwnProperty.call(spDiscByProduct,l.product_id)) row.discount_percent = spDiscByProduct[l.product_id];
+    const lineDisc = parseFloat(l.discount_percent);
+    if(Number.isFinite(lineDisc) && lineDisc !== 0) row.discount_percent = lineDisc;
+    else if(spDiscByProduct && Object.prototype.hasOwnProperty.call(spDiscByProduct,l.product_id)) row.discount_percent = spDiscByProduct[l.product_id];
     return row;
   });
   const lineInsResp = await fetch(SURL+'/rest/v1/purchase_lines', {
@@ -5659,6 +5698,11 @@ async function savePur() {
     // A3: abort rather than post units to the pack record.
     if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links for a line \u2014 save stopped so units are not posted to the wrong product. Try again.','err'); return; }
     const comps = await compResp.json();
+    if(!comps.length && (prod?.product_type === 'bulk' || prod?.product_type === 'variety')) {
+      hideL();
+      toast('⛔ Bulk/variety product “'+(prod?.name||l.product_id)+'” has no component setup. Save stopped before inventory could post to the pack record. Link its base product(s) first.','err');
+      return;
+    }
     if(comps.length) {
       // l.units is already the individual unit count (cases × qty_per_pack entered by user).
       // For bulk (1 component): all units go to the single component at l.unit_cost.
