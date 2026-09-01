@@ -6364,6 +6364,21 @@ async function handleIF(file) {
 
 // ─── PHYSICAL COUNT ────────────────────────────────────────────────────────
 
+// CANONICAL PHYSICAL-COUNT ELIGIBILITY RULE — single source of truth.
+// Every physical-count product-entry and identity path must use this helper
+// rather than its own filter, so the paths cannot drift apart again.
+//
+// A product may be physically counted only if it is active, is not a bulk
+// pack, and is not a variety-pack PARENT record. Variety-pack parents are
+// containers for their components; counting one as an individual product
+// would post a variance against inventory that does not exist as a unit.
+function isPhysicalCountProduct(p){
+  return !!p &&
+    p.is_active === true &&
+    p.product_type !== 'bulk' &&
+    p.is_variety_pack !== true;
+}
+
 async function openPC(){
   countEntries=[];
   _pcSnapshot={};
@@ -6425,7 +6440,7 @@ function pcSearchInput(){
   if(!q||q.length<2){drop.style.display='none';return;}
   // Only suggest if it doesn't look like a pure barcode (all digits)
   if(/^\d+$/.test(q)){drop.style.display='none';return;}
-  const matches=AP.filter(p=>p.product_type!=='bulk'&&p.is_active!==false&&(p.name.toLowerCase().includes(q)||(p.barcode||'').includes(q))).slice(0,8);
+  const matches=AP.filter(p=>isPhysicalCountProduct(p)&&(p.name.toLowerCase().includes(q)||(p.barcode||'').includes(q))).slice(0,8);
   if(!matches.length){drop.style.display='none';return;}
   drop.style.display='block';
   drop.innerHTML=matches.map(p=>`
@@ -6440,6 +6455,11 @@ function pcSearchInput(){
 function pcSelectProduct(pid){
   const prod=AP.find(p=>p.id===pid);
   if(!prod)return;
+  if(!isPhysicalCountProduct(prod)){
+    document.getElementById('pc-search-drop').style.display='none';
+    document.getElementById('pc-bc-err').textContent=prod.name+' cannot be physically counted \u2014 it is a '+(prod.product_type==='bulk'?'bulk pack':'variety pack')+'. Count its individual products instead.';
+    return;
+  }
   document.getElementById('pc-search-drop').style.display='none';
   document.getElementById('pc-bc').value='';
   document.getElementById('pc-bc-err').textContent='';
@@ -6451,19 +6471,19 @@ async function pcLookupBC(){
   if(!bc)return;
   document.getElementById('pc-search-drop').style.display='none';
 
-  // Try primary barcode (exclude bulk — sales only touch individual)
-  let prod=AP.find(p=>p.barcode===bc && p.product_type!=='bulk');
+  // Try primary barcode — canonical physical-count eligibility only
+  let prod=AP.find(p=>p.barcode===bc && isPhysicalCountProduct(p));
 
   // Try alt barcodes — cache first, then DB fallback
   if(!prod){
-    prod = AP.find(p => p.product_type!=='bulk' && p._altBarcodes && p._altBarcodes.includes(bc));
+    prod = AP.find(p => isPhysicalCountProduct(p) && p._altBarcodes && p._altBarcodes.includes(bc));
   }
   if(!prod){
     try{
       const altTokPC = await getAuthToken();
       const r=await fetch(SURL+'/rest/v1/product_barcodes?barcode=eq.'+encodeURIComponent(bc)+'&select=product_id',
         {headers:{'apikey':SKEY,'Authorization':'Bearer '+altTokPC}});
-      if(r.ok){const rows=await r.json();if(rows.length)prod=AP.find(p=>p.id===rows[0].product_id&&p.product_type!=='bulk');}
+      if(r.ok){const rows=await r.json();if(rows.length)prod=AP.find(p=>p.id===rows[0].product_id&&isPhysicalCountProduct(p));}
     }catch(e){}
   }
 
@@ -6472,7 +6492,7 @@ async function pcLookupBC(){
     try{
       const r=await fetch(SURL+'/rest/v1/supplier_skus?bulk_barcode=eq.'+encodeURIComponent(bc)+'&select=product_id',
         {headers:{'apikey':SKEY,'Authorization':'Bearer '+SKEY}});
-      if(r.ok){const rows=await r.json();if(rows.length)prod=AP.find(p=>p.id===rows[0].product_id);}
+      if(r.ok){const rows=await r.json();if(rows.length)prod=AP.find(p=>p.id===rows[0].product_id&&isPhysicalCountProduct(p));}
     }catch(e){}
   }
 
@@ -6487,6 +6507,14 @@ async function pcLookupBC(){
 }
 
 function pcAddEntry(prod){
+  // FINAL ELIGIBILITY GUARD — last line of defence. Every caller is expected to
+  // have filtered already; this ensures a future lookup path cannot put an
+  // ineligible product into countEntries even if its own filter drifts.
+  if(!isPhysicalCountProduct(prod)){
+    const err=document.getElementById('pc-bc-err');
+    if(err) err.textContent=((prod&&prod.name)||'That product')+' cannot be physically counted \u2014 bulk packs and variety-pack parents are not individually countable.';
+    return;
+  }
   // Already in list? Focus its input instead
   const existing=countEntries.find(e=>e.product_id===prod.id);
   if(existing){
@@ -6812,9 +6840,9 @@ function pcCopyReport(){
 // Machine Count + Stock Room are blank. Total auto-calculates, shows blank when zero.
 function downloadCountSheet() {
   if(typeof XLSX === 'undefined'){ toast('Excel library not loaded — please refresh','err'); return; }
-  const prods = AP.filter(p => p.product_type !== 'bulk' && p.is_active === true)
+  const prods = AP.filter(isPhysicalCountProduct)
     .sort((a,b) => a.name.localeCompare(b.name));
-  if(!prods.length){ toast('No active products found','err'); return; }
+  if(!prods.length){ toast('No countable products found','err'); return; }
 
   // Build rows — Total column seeded with 0 (overwritten with formula below)
   const rows = [['Product Name','Barcode','Book Qty','Machine Count','Stock Room','Total']];
@@ -6931,7 +6959,7 @@ function _pcDetectHeader(aoa){
 // and is never auto-matched.
 function _pcBuildIdentity(){
   const bc={}, nm={};
-  const prods=AP.filter(p=>p.product_type!=='bulk' && p.is_active===true);
+  const prods=AP.filter(isPhysicalCountProduct);
   const add=(map,key,pid)=>{
     if(!key) return;
     const k=String(key).trim();
