@@ -6866,6 +6866,304 @@ function downloadCountSheet() {
   XLSX.writeFile(wb, 'CountSheet_' + new Date().toLocaleDateString('en-CA') + '.xlsx');
   toast('Count sheet downloaded','ok');
 }
+
+// ─── COUNT SHEET IMPORT ─────────────────────────────────────────────────────
+// Reads a filled count sheet produced by downloadCountSheet() and loads the
+// PHYSICAL COUNTS ONLY into countEntries.
+//
+// CRITICAL: the workbook's "Book Qty" column is reference/audit evidence only.
+// book_qty in countEntries stays locked to _pcSnapshot, taken at modal open.
+// This importer NEVER overwrites it — variance must always be measured against
+// the locked snapshot, not against a number typed into a spreadsheet.
+//
+// This function performs NO database writes. Posting remains exclusively
+// postCountResults(), reached via Save Count & Post Adjustments.
+
+function _pcNormHdr(s){ return String(s==null?'':s).toLowerCase().replace(/[^a-z0-9]/g,''); }
+
+// Strict numeric parse for count cells.
+// Returns {blank:true} | {value:n} | {invalid:'reason'}
+function _pcParseCount(raw){
+  if(raw===null||raw===undefined) return {blank:true};
+  if(typeof raw==='number'){
+    if(!isFinite(raw)) return {invalid:'not a number'};
+    if(raw<0) return {invalid:'negative'};
+    if(Math.abs(raw-Math.round(raw))>1e-9) return {invalid:'not a whole number'};
+    return {value:Math.round(raw)};
+  }
+  const s=String(raw).trim();
+  if(s==='') return {blank:true};
+  const cleaned=s.replace(/,/g,'');
+  if(!/^-?\d+(\.0+)?$/.test(cleaned)) return {invalid:'not a number'};
+  const n=Number(cleaned);
+  if(!isFinite(n)) return {invalid:'not a number'};
+  if(n<0) return {invalid:'negative'};
+  return {value:Math.round(n)};
+}
+
+// Locate the header row and map the six known columns.
+// Returns {headerRow, idx:{name,barcode,book,machine,stock,total}} or null.
+function _pcDetectHeader(aoa){
+  const limit=Math.min(aoa.length,15);
+  for(let r=0;r<limit;r++){
+    const row=aoa[r]||[];
+    const idx={name:-1,barcode:-1,book:-1,machine:-1,stock:-1,total:-1};
+    for(let c=0;c<row.length;c++){
+      const h=_pcNormHdr(row[c]);
+      if(!h) continue;
+      if(idx.name<0    && (h==='productname'||h==='product'||h==='name')) idx.name=c;
+      else if(idx.barcode<0 && (h==='barcode'||h==='upc'||h==='sku')) idx.barcode=c;
+      else if(idx.book<0    && (h==='bookqty'||h==='book'||h==='bookquantity'||h==='systemqty')) idx.book=c;
+      else if(idx.machine<0 && (h==='machinecount'||h==='machine'||h==='machineqty')) idx.machine=c;
+      else if(idx.stock<0   && (h==='stockroom'||h==='stock'||h==='stockroomcount'||h==='warehouse')) idx.stock=c;
+      else if(idx.total<0   && (h==='total'||h==='totalcount'||h==='physicaltotal')) idx.total=c;
+    }
+    // A usable header must identify a product and at least one count column.
+    if((idx.name>=0||idx.barcode>=0) && (idx.machine>=0||idx.stock>=0||idx.total>=0)){
+      return {headerRow:r, idx};
+    }
+  }
+  return null;
+}
+
+// Build barcode and name identity maps over the CURRENT ACTIVE product
+// population. Any key resolving to more than one product is marked ambiguous
+// and is never auto-matched.
+function _pcBuildIdentity(){
+  const bc={}, nm={};
+  const prods=AP.filter(p=>p.product_type!=='bulk' && p.is_active===true);
+  const add=(map,key,pid)=>{
+    if(!key) return;
+    const k=String(key).trim();
+    if(!k) return;
+    if(!map[k]) map[k]=[];
+    if(map[k].indexOf(pid)<0) map[k].push(pid);
+  };
+  prods.forEach(p=>{
+    add(bc,p.barcode,p.id);
+    (p._altBarcodes||[]).forEach(b=>add(bc,b,p.id));
+    add(nm,String(p.name||'').trim().toLowerCase(),p.id);
+  });
+  return {bc,nm,count:prods.length};
+}
+
+async function pcUploadCSV(inputEl){
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if(inputEl) inputEl.value='';   // allow re-selecting the same file
+  if(!file) return;
+
+  if(!countEntries && countEntries!==0) countEntries=[];
+  const ext=(file.name.split('.').pop()||'').toLowerCase();
+
+  let aoa=null;
+  try{
+    showL('Reading count sheet...');
+    if(ext==='xlsx'||ext==='xls'){
+      if(typeof XLSX==='undefined'){ hideL(); toast('Excel library not loaded — please refresh','err'); return; }
+      const buf=await file.arrayBuffer();
+      const wb=XLSX.read(new Uint8Array(buf),{type:'array'});
+      // Prefer the sheet downloadCountSheet() writes; otherwise the first sheet.
+      const shName = wb.SheetNames.indexOf('Count Sheet')>=0 ? 'Count Sheet' : wb.SheetNames[0];
+      const ws=wb.Sheets[shName];
+      if(!ws){ hideL(); toast('No readable worksheet found in that file','err'); return; }
+      // header:1 -> array of arrays. Cached formula values are NOT trusted:
+      // the Total column is recomputed below from Machine Count + Stock Room.
+      aoa=XLSX.utils.sheet_to_json(ws,{header:1,defval:'',blankrows:false,raw:true});
+    } else if(ext==='csv'){
+      // parseCSV() returns header-keyed objects (row 0 consumed as the header).
+      // It is shared with the sales importer and is deliberately not modified;
+      // rebuild the array-of-arrays shape the header detector expects.
+      const text=await file.text();
+      const objs=parseCSV(text);
+      if(objs&&objs.length){
+        const keys=Object.keys(objs[0]);
+        aoa=[keys].concat(objs.map(o=>keys.map(k=>o[k])));
+      } else {
+        aoa=[];
+      }
+    } else {
+      hideL(); toast('Unsupported file type — use .xlsx, .xls or .csv','err'); return;
+    }
+  }catch(err){
+    hideL();
+    toast('Could not read that file: '+(err&&err.message?err.message:'unknown error'),'err');
+    console.error('pcUploadCSV read error:',err);
+    return;
+  }
+
+  if(!aoa||!aoa.length){ hideL(); toast('That file appears to be empty','err'); return; }
+
+  const det=_pcDetectHeader(aoa);
+  if(!det){
+    hideL();
+    toast('Could not find the count sheet header row (Product Name / Barcode / Machine Count / Stock Room). Use the downloaded count sheet as your template.','err');
+    return;
+  }
+
+  const ident=_pcBuildIdentity();
+  const stats={read:0,matched:0,loaded:0,notCounted:0,unmatched:0,invalid:0,ambiguous:0,bookMismatch:0};
+  const problems=[];
+  const pending=[];       // {pid,name,qty}
+  const seenPid={};       // duplicate rows for one product within the file
+
+  for(let r=det.headerRow+1;r<aoa.length;r++){
+    const row=aoa[r]||[];
+    const rawName   = det.idx.name>=0    ? row[det.idx.name]    : '';
+    const rawBc     = det.idx.barcode>=0 ? row[det.idx.barcode] : '';
+    const rawMach   = det.idx.machine>=0 ? row[det.idx.machine] : '';
+    const rawStock  = det.idx.stock>=0   ? row[det.idx.stock]   : '';
+    const rawTotal  = det.idx.total>=0   ? row[det.idx.total]   : '';
+    const rawBook   = det.idx.book>=0    ? row[det.idx.book]    : '';
+
+    const nameStr=String(rawName==null?'':rawName).trim();
+    const bcStr=String(rawBc==null?'':rawBc).trim();
+    // Skip structurally empty rows entirely — they are not "read".
+    if(!nameStr && !bcStr) continue;
+    stats.read++;
+    const label = nameStr || ('barcode '+bcStr);
+
+    // ── Count values ────────────────────────────────────────────────────────
+    const pm=_pcParseCount(rawMach);
+    const ps=_pcParseCount(rawStock);
+    if(pm.invalid||ps.invalid){
+      stats.invalid++;
+      problems.push({type:'invalid',label,detail:'Machine Count / Stock Room '+(pm.invalid||ps.invalid)});
+      continue;
+    }
+    let qty=null;
+    if(pm.blank&&ps.blank){
+      // Both count fields blank. Fall back to an explicitly supplied Total only
+      // if the sheet carries one; otherwise this row was simply not counted.
+      const pt=_pcParseCount(rawTotal);
+      if(pt.invalid){
+        stats.invalid++;
+        problems.push({type:'invalid',label,detail:'Total '+pt.invalid});
+        continue;
+      }
+      if(pt.blank){ stats.notCounted++; continue; }
+      // Workbooks written by downloadCountSheet() carry a cached Total of 0
+      // behind a formula. With both count cells blank that 0 is a stale cached
+      // value, not a real count, so it is ignored rather than posted as zero.
+      if(pt.value===0){ stats.notCounted++; continue; }
+      qty=pt.value;
+    } else {
+      // Physical Total = Machine Count + Stock Room. Computed, never read from
+      // the workbook's cached formula result.
+      qty=(pm.blank?0:pm.value)+(ps.blank?0:ps.value);
+    }
+
+    // ── Product identity ────────────────────────────────────────────────────
+    let pid=null;
+    if(bcStr){
+      const hit=ident.bc[bcStr];
+      if(hit&&hit.length===1) pid=hit[0];
+      else if(hit&&hit.length>1){
+        stats.ambiguous++;
+        problems.push({type:'ambiguous',label,detail:'barcode '+bcStr+' matches '+hit.length+' active products'});
+        continue;
+      }
+    }
+    if(!pid && nameStr){
+      const hit=ident.nm[nameStr.toLowerCase()];
+      if(hit&&hit.length===1) pid=hit[0];
+      else if(hit&&hit.length>1){
+        stats.ambiguous++;
+        problems.push({type:'ambiguous',label,detail:'product name matches '+hit.length+' active products'});
+        continue;
+      }
+    }
+    if(!pid){
+      stats.unmatched++;
+      problems.push({type:'unmatched',label,detail:bcStr?('barcode '+bcStr+' not found'):'no matching active product'});
+      continue;
+    }
+    if(seenPid[pid]){
+      stats.ambiguous++;
+      problems.push({type:'ambiguous',label,detail:'appears more than once in this file'});
+      continue;
+    }
+    seenPid[pid]=true;
+    stats.matched++;
+
+    // Audit only — the workbook's Book Qty is NEVER applied to countEntries.
+    const pb=_pcParseCount(rawBook);
+    if(pb.value!==undefined){
+      const snapBook=(_pcSnapshot[pid]||{}).on_hand_qty;
+      if(snapBook!==undefined && Number(snapBook)!==pb.value) stats.bookMismatch++;
+    }
+
+    pending.push({pid,name:nameStr,qty});
+  }
+
+  // ── Apply physical counts. book_qty always comes from the locked snapshot ──
+  for(const p of pending){
+    const existing=countEntries.find(e=>e.product_id===p.pid);
+    if(existing){
+      existing.counted_qty=p.qty;              // book_qty deliberately untouched
+    } else {
+      const prod=AP.find(x=>x.id===p.pid);
+      const snap=_pcSnapshot[p.pid]||{on_hand_qty:(prod&&prod.on_hand_qty)||0,average_cost:parseFloat(prod&&prod.average_cost)||0};
+      countEntries.push({
+        product_id:p.pid,
+        name:(prod&&prod.name)||p.name,
+        book_qty:snap.on_hand_qty,
+        counted_qty:p.qty,
+        avg_cost:snap.average_cost
+      });
+    }
+    stats.loaded++;
+  }
+
+  renderCountList();   // also calls renderCountSummary()
+  hideL();
+  _pcRenderImportReport(file.name,stats,problems);
+
+  if(stats.loaded){
+    toast('\u2705 Loaded '+stats.loaded+' counted product'+(stats.loaded!==1?'s':'')+' from '+file.name+
+          (stats.unmatched||stats.invalid||stats.ambiguous ? ' \u00B7 '+(stats.unmatched+stats.invalid+stats.ambiguous)+' row(s) need review' : ''),
+          (stats.unmatched||stats.invalid||stats.ambiguous)?'warn':'ok');
+  } else {
+    toast('\u26A0 No counts were loaded from '+file.name+' \u2014 see the import summary below','warn');
+  }
+}
+
+function _pcRenderImportReport(fileName,stats,problems){
+  const el=document.getElementById('pc-report');
+  if(!el) return;
+  const chip=(label,val,color)=>`<div style="flex:1;min-width:84px;text-align:center;padding:6px 4px;border:0.5px solid var(--border);border-radius:8px">
+      <div style="font-size:16px;font-weight:700;color:${color||'var(--gray-900)'}">${val}</div>
+      <div style="font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:var(--gray-400)">${label}</div>
+    </div>`;
+  const problemRows=problems.slice(0,40).map(p=>{
+    const c=p.type==='invalid'?'var(--red-mid)':p.type==='ambiguous'?'var(--amber)':'var(--gray-600)';
+    const tag=p.type==='invalid'?'INVALID':p.type==='ambiguous'?'AMBIGUOUS':'UNMATCHED';
+    return `<div style="display:flex;gap:8px;padding:4px 0;border-bottom:0.5px solid var(--border);font-size:11px">
+      <span style="flex:0 0 78px;font-weight:700;color:${c}">${tag}</span>
+      <span style="flex:1"><strong>${p.label}</strong> \u2014 ${p.detail}</span></div>`;
+  }).join('');
+  el.innerHTML=`
+    <div class="card" style="padding:12px">
+      <div style="font-weight:700;margin-bottom:8px">Count sheet import \u2014 ${fileName}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        ${chip('Rows read',stats.read)}
+        ${chip('Matched',stats.matched)}
+        ${chip('Loaded',stats.loaded,'var(--green)')}
+        ${chip('Not counted',stats.notCounted)}
+        ${chip('Unmatched',stats.unmatched,stats.unmatched?'var(--red-mid)':null)}
+        ${chip('Invalid',stats.invalid,stats.invalid?'var(--red-mid)':null)}
+        ${chip('Ambiguous',stats.ambiguous,stats.ambiguous?'var(--amber)':null)}
+      </div>
+      <div style="font-size:11px;color:var(--gray-600)">
+        Book quantities came from the locked inventory snapshot taken when this count was opened.
+        Any Book Qty in the uploaded file was treated as reference only and was not applied.
+        ${stats.bookMismatch?'<br><strong style="color:var(--amber)">\u26A0 '+stats.bookMismatch+' row(s) had a Book Qty differing from the locked snapshot \u2014 the snapshot was used.</strong>':''}
+      </div>
+      ${problemRows?`<div style="margin-top:10px"><div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;color:var(--gray-400);margin-bottom:4px">Rows needing review</div>${problemRows}${problems.length>40?`<div style="font-size:11px;color:var(--gray-400);padding-top:4px">\u2026 and ${problems.length-40} more</div>`:''}</div>`:''}
+      <div style="font-size:11px;color:var(--gray-400);margin-top:8px">Nothing has been posted. Review the counts above, then use Save Count &amp; Post Adjustments.</div>
+    </div>`;
+  el.style.display='block';
+}
+
 function parseCSV(text){
   // RFC 4180 compliant — handles quoted fields containing commas (e.g. "Glaceau ,Vitamin Water...")
   function tokenize(row){
@@ -10067,7 +10365,7 @@ function toast(msg,type=''){
     <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
       <button class="btn btn-sm" style="flex:1" onclick="downloadCountSheet()">&#11015; Download Count Sheet (Excel)</button>
       <label class="btn btn-sm" style="flex:1;cursor:pointer;justify-content:center">
-        &#11014; Upload Filled CSV
+        &#11014; Upload Filled Count Sheet
         <input type="file" accept=".csv,.xlsx,.xls" style="display:none" onchange="pcUploadCSV(this)">
       </label>
     </div>
