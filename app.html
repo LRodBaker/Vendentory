@@ -823,7 +823,7 @@ body.ro #ro-badge{display:flex!important}
     <div class="modal-title">&#8617; Credit / Refund</div>
     <button class="mc" onclick="closeM('m-refund')">&#10005;</button>
     <div id="m-refund-header" style="font-size:13px;color:var(--gray-600);margin-bottom:14px;padding:10px 12px;background:var(--red-light);border-radius:8px;border:1px solid #FCA5A5"></div>
-    <div style="font-size:12px;color:var(--gray-600);margin-bottom:12px">Select the items being returned and enter the quantity. Cost is pre-filled from the original purchase. Only items that were received can be refunded.</div>
+    <div style="font-size:12px;color:var(--gray-600);margin-bottom:12px">Enter the credited cases and choose what happened to the merchandise. Bulk packs are mapped to their individual inventory product. The database validates quantities, value, and duplicate submissions before writing anything.</div>
     <div id="m-refund-lines" style="margin-bottom:14px"></div>
     <div class="fg" style="margin-bottom:12px">
       <label class="fl">Refund date</label>
@@ -832,6 +832,10 @@ body.ro #ro-badge{display:flex!important}
     <div class="fg" style="margin-bottom:14px">
       <label class="fl">Notes (optional)</label>
       <input class="fi" id="refund-notes" placeholder="e.g. Item damaged, never shipped, etc.">
+    </div>
+    <div class="fg" style="margin-bottom:14px">
+      <label class="fl">Supplier refund reference</label>
+      <input class="fi" id="refund-reference" placeholder="e.g. Amazon refund confirmation or credit memo">
     </div>
     <div style="background:var(--gray-50);border-radius:8px;padding:10px 12px;margin-bottom:16px;font-size:13px">
       <div style="display:flex;justify-content:space-between">
@@ -5104,7 +5108,8 @@ async function deletePurchase(id, label) {
 
 // ─── CREDIT / REFUND ─────────────────────────────────────────────────────────
 let _refundPurId = null;
-let _refundLines = []; // [{product_id, name, cases_ordered, cases_in_stock, units_per_case, cost_per_case, unit_cost, refund_cases}]
+let _refundLines = [];
+let _refundIdempotencyKey = null;
 
 async function openRefundModal(id) {
   showL('Loading purchase...');
@@ -5120,9 +5125,9 @@ async function openRefundModal(id) {
     if(!pur) throw new Error('Purchase not found');
 
     // Load purchase lines — all statuses (ordered, partial, received)
-    const lResp = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+id+'&select=product_id,cases,cost_per_case,units_received,unit_cost,line_total,products(name)',{headers:wh});
+    const lResp = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+id+'&select=id,product_id,cases,cost_per_case,units_received,unit_cost,line_total,products(id,name,product_type)',{headers:wh});
     if(!lResp.ok) throw new Error('Could not load purchase lines');
-    const lines = lResp.ok ? await lResp.json() : [];
+    const lines = await lResp.json();
 
     // Load actual units posted to inventory for this purchase (the real received qty)
     // This handles ordered/partial orders where only some items physically arrived
@@ -5131,16 +5136,30 @@ async function openRefundModal(id) {
         +'&transaction_type=eq.purchase_receipt&select=product_id,quantity_change',
       {headers:wh}
     );
-    const txns = txnResp.ok ? await txnResp.json() : [];
-    // Sum positive inventory postings per product (negative = prior refund, skip)
+    if(!txnResp.ok) throw new Error('Could not load receipt transactions');
+    const txns = await txnResp.json();
     const receivedMap = {};
     for(const t of txns){
       const q = parseFloat(t.quantity_change)||0;
       if(q > 0) receivedMap[t.product_id] = (receivedMap[t.product_id]||0) + q;
     }
 
+    const compMap = {};
+    await Promise.all(lines.map(async l=>{
+      const cr = await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack,products!product_components_component_product_id_fkey(id,name)',{headers:wh});
+      if(!cr.ok) throw new Error('Could not load component mapping for '+(l.products?.name||l.product_id));
+      compMap[l.product_id] = await cr.json();
+    }));
+
+    const priorResp = await fetch(SURL+'/rest/v1/purchase_refund_lines?select=original_purchase_line_id,cases_credited&original_purchase_line_id=in.('+lines.map(l=>l.id).join(',')+')',{headers:wh});
+    if(!priorResp.ok) throw new Error('Refund migration is not deployed or refund history could not be loaded');
+    const priorRows = await priorResp.json();
+    const priorMap = {};
+    for(const r of priorRows) priorMap[r.original_purchase_line_id]=(priorMap[r.original_purchase_line_id]||0)+(parseFloat(r.cases_credited)||0);
+
     hideL();
     _refundPurId = id;
+    _refundIdempotencyKey = crypto.randomUUID();
 
     // Header info
     const supName = pur.suppliers?.name || 'Unknown supplier';
@@ -5155,30 +5174,27 @@ async function openRefundModal(id) {
     // Default refund date to today
     document.getElementById('refund-date').value = new Date().toISOString().split('T')[0];
     document.getElementById('refund-notes').value = '';
+    document.getElementById('refund-reference').value = '';
 
-    // Build refund lines — work in CASES, not individual units
-    // cases_ordered   = how many cases were on the PO
-    // cases_in_stock  = how many cases worth of units are actually in inventory
-    // units_per_case  = units_received / cases (derived)
-    // cost_per_case   = what was paid per case (shown to Rod, used for credit total)
     _refundLines = lines.map(l => {
       const casesOrdered = parseInt(l.cases) || 1;
       const unitsReceived = parseInt(l.units_received) || 0;
       const unitsPerCase = casesOrdered > 0 ? Math.round(unitsReceived / casesOrdered) : unitsReceived;
       const costPerCase = parseFloat(l.cost_per_case) || (parseFloat(l.unit_cost)||0) * unitsPerCase;
-      const inInventoryUnits = receivedMap[l.product_id] || 0;
-      // Convert inventory units back to cases — how many full cases can be refunded
+      const comps = compMap[l.product_id]||[];
+      const inventoryProductId = comps.length===1 ? comps[0].component_product_id : l.product_id;
+      const inventoryProductName = comps.length===1 ? (comps[0].products?.name||inventoryProductId) : (l.products?.name||l.product_id);
+      const inInventoryUnits = receivedMap[inventoryProductId] || 0;
       const casesInStock = unitsPerCase > 0 ? Math.floor(inInventoryUnits / unitsPerCase) : 0;
+      const priorCases = priorMap[l.id]||0;
       return {
-        product_id:    l.product_id,
-        name:          l.products?.name || l.product_id,
-        cases_ordered: casesOrdered,
-        cases_in_stock: casesInStock,
-        units_per_case: unitsPerCase,
-        cost_per_case:  costPerCase,
-        unit_cost:      parseFloat(l.unit_cost)||0,
-        units_in_inventory: inInventoryUnits,
-        refund_cases:   0   // user enters cases, not units
+        line_id:l.id, product_id:l.product_id, name:l.products?.name||l.product_id,
+        inventory_product_id:inventoryProductId, inventory_product_name:inventoryProductName,
+        mapping_valid:l.products?.product_type==='individual'||comps.length===1,
+        cases_ordered:casesOrdered, cases_remaining:Math.max(0,casesOrdered-priorCases),
+        cases_in_stock:casesInStock, units_per_case:unitsPerCase,
+        cost_per_case:costPerCase, unit_cost:parseFloat(l.unit_cost)||0,
+        refund_cases:0, disposition:'never_received', net_unit_cost:0
       };
     });
 
@@ -5195,27 +5211,23 @@ function renderRefundLines() {
   if(!_refundLines.length){ el.innerHTML='<div class="tm">No line items found on this purchase.</div>'; return; }
 
   el.innerHTML = `
-    <div style="display:grid;grid-template-columns:1fr 80px 80px 90px 90px;gap:6px;font-size:11px;font-weight:600;color:var(--gray-400);padding:0 4px;margin-bottom:4px">
-      <div>PRODUCT</div><div style="text-align:right">ORDERED</div><div style="text-align:right">IN STOCK</div><div style="text-align:right">COST/CASE</div><div style="text-align:right">RETURN CASES</div>
-    </div>`+
+    <div style="font-size:11px;font-weight:600;color:var(--gray-400);padding:0 4px;margin-bottom:4px">REFUND LINES</div>`+
     _refundLines.map((l,i) => {
-      const maxCases = l.cases_in_stock;
-      const creditOnly = maxCases === 0;
       return `
-    <div style="display:grid;grid-template-columns:1fr 80px 80px 90px 90px;gap:6px;align-items:center;padding:8px 4px;border-bottom:0.5px solid var(--border);${creditOnly?'opacity:0.5':''}">
-      <div style="font-size:13px;line-height:1.3">${l.name}
-        <div style="font-size:11px;color:var(--gray-400)">${l.units_per_case} units/case · ${fmt(l.unit_cost)}/unit</div>
-        ${creditOnly?'<div style="font-size:10px;color:var(--amber)">credit only — not in inventory</div>':''}
+    <div style="padding:10px 4px;border-bottom:0.5px solid var(--border)">
+      <div style="font-size:13px;font-weight:600">${l.name}</div>
+      <div style="font-size:11px;color:var(--gray-400);margin:3px 0 8px">${l.cases_remaining} of ${l.cases_ordered} cases refundable · ${l.units_per_case} units/case · ${fmt(l.cost_per_case)}/case · mapped to ${l.inventory_product_name}</div>
+      <div style="display:grid;grid-template-columns:95px 1fr 105px;gap:8px;align-items:end">
+        <div><label class="fl">Cases</label><input class="fi" type="number" min="0" max="${l.cases_remaining}" step="1" value="0" oninput="updateRefundQty(${i},this.value)"></div>
+        <div><label class="fl">Disposition</label><select class="fi" onchange="updateRefundDisposition(${i},this.value)">
+          <option value="never_received" ${l.disposition==='never_received'?'selected':''}>Never received — credit only</option>
+          <option value="returned" ${l.disposition==='returned'?'selected':''}>Returned — remove inventory</option>
+          <option value="retained_existing" ${l.disposition==='retained_existing'?'selected':''}>Kept — already in inventory</option>
+          <option value="retained_added" ${l.disposition==='retained_added'?'selected':''}>Kept — add to inventory</option>
+        </select></div>
+        <div><label class="fl">Net cost/unit</label><input class="fi" id="refund-net-${i}" type="number" min="0" step="0.0001" value="${l.net_unit_cost}" ${l.disposition==='retained_added'?'':'disabled'} oninput="updateRefundNetCost(${i},this.value)"></div>
       </div>
-      <div style="font-size:12px;text-align:right;color:var(--gray-600)">${l.cases_ordered} cases</div>
-      <div style="font-size:12px;text-align:right;color:var(--gray-600);font-weight:${maxCases>0?'600':'400'}">${maxCases} cases</div>
-      <div style="font-size:12px;text-align:right;color:var(--gray-600)">${fmt(l.cost_per_case)}</div>
-      <div style="text-align:right">
-        <input type="number" min="0" max="${maxCases}" step="1" value="${l.refund_cases}"
-          style="width:70px;text-align:right;font-size:13px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;background:var(--white)"
-          ${creditOnly?'disabled title="No inventory posted for this item"':''}
-          oninput="updateRefundQty(${i}, this.value)">
-      </div>
+      ${l.mapping_valid?'':'<div style="font-size:11px;color:var(--red);margin-top:6px">Inventory dispositions are blocked: this bulk/variety product does not have exactly one component mapping.</div>'}
     </div>`;
     }).join('');
 
@@ -5223,11 +5235,20 @@ function renderRefundLines() {
 }
 
 function updateRefundQty(i, val) {
-  const max = _refundLines[i].cases_in_stock;
+  const max = _refundLines[i].cases_remaining;
   const cases = Math.max(0, Math.min(parseInt(val)||0, max));
   _refundLines[i].refund_cases = cases;
   updateRefundTotal();
 }
+
+function updateRefundDisposition(i,val){
+  const l=_refundLines[i];
+  if(val!=='never_received'&&!l.mapping_valid){ toast('Fix this product’s component mapping before changing inventory','err'); renderRefundLines(); return; }
+  l.disposition=val;
+  const net=document.getElementById('refund-net-'+i);
+  if(net) net.disabled=val!=='retained_added';
+}
+function updateRefundNetCost(i,val){ _refundLines[i].net_unit_cost=Math.max(0,parseFloat(val)||0); }
 
 function updateRefundTotal() {
   const total = _refundLines.reduce((s,l) => s + (l.refund_cases * l.cost_per_case), 0);
@@ -5242,6 +5263,7 @@ async function saveRefund() {
   if(!refundDate){ toast('Select a refund date','err'); return; }
 
   const notes = document.getElementById('refund-notes').value||'';
+  const supplierReference = document.getElementById('refund-reference').value||'';
   const creditTotal = refundLines.reduce((s,l) => s + (l.refund_cases * l.cost_per_case), 0);
 
   const btn = document.getElementById('refund-save-btn');
@@ -5252,78 +5274,28 @@ async function saveRefund() {
     const tok = await getAuthToken();
     const wh = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
 
-    // 1 — Load original purchase header for supplier/invoice reference
-    const pResp = await fetch(SURL+'/rest/v1/purchases?id=eq.'+_refundPurId+'&select=supplier_id,invoice_number',{headers:wh});
-    const pArr = pResp.ok ? await pResp.json() : [];
-    const origPur = pArr[0]||{};
-
-    // 2 — Create refund purchase record (negative total)
-    const refundBody = {
-      supplier_id: origPur.supplier_id||null,
-      invoice_number: origPur.invoice_number ? 'REFUND-'+origPur.invoice_number : null,
-      purchase_date: refundDate,
-      status: 'refund',
-      subtotal_amount: -creditTotal,
-      total_amount: -creditTotal,
-      shipping_cost: 0,
-      tax_amount: 0,
-      extra_costs: 0,
-      discount_amount: 0,
-      notes: 'Credit/refund against purchase '+_refundPurId+(notes?' — '+notes:''),
-      created_by: CU?.id
+    const rpcBody={
+      p_original_purchase_id:_refundPurId,p_refund_date:refundDate,
+      p_supplier_reference:supplierReference,p_notes:notes,
+      p_idempotency_key:_refundIdempotencyKey,
+      p_lines:refundLines.map(l=>({
+        original_purchase_line_id:l.line_id,credited_pack_product_id:l.product_id,
+        inventory_product_id:l.disposition==='never_received'?null:l.inventory_product_id,
+        disposition:l.disposition,cases_credited:l.refund_cases,units_per_case:l.units_per_case,
+        credit_amount:Number((l.refund_cases*l.cost_per_case).toFixed(2)),net_unit_cost:l.net_unit_cost
+      }))
     };
-    const rPurResp = await fetch(SURL+'/rest/v1/purchases',{method:'POST',headers:{...wh,'Prefer':'return=representation'},body:JSON.stringify(refundBody)});
-    if(!rPurResp.ok){
-      let errDetail='Could not create refund record';
-      try{ const e=await rPurResp.json(); errDetail+=' — '+(e?.message||e?.details||e?.hint||JSON.stringify(e)); }catch(ex){}
-      throw new Error(errDetail);
+    const rpcResp=await fetch(SURL+'/rest/v1/rpc/post_supplier_refund',{method:'POST',headers:wh,body:JSON.stringify(rpcBody)});
+    if(!rpcResp.ok){
+      let detail='Atomic refund failed';
+      try{const e=await rpcResp.json();detail+=' — '+(e.message||e.details||e.hint||JSON.stringify(e));}catch(ignore){}
+      throw new Error(detail);
     }
-    const rPurArr = await rPurResp.json();
-    const refundPurId = (Array.isArray(rPurArr)?rPurArr[0]:rPurArr)?.id;
-    if(!refundPurId) throw new Error('No refund purchase ID returned');
-
-    // 3 — Insert negative purchase_lines (for COGS reports)
-    const purLines = refundLines.map(l => ({
-      purchase_id: refundPurId,
-      product_id: l.product_id,
-      cases: 0,
-      cost_per_case: 0,
-      units_received: -(l.refund_cases * l.units_per_case),
-      unit_cost: l.unit_cost,
-      line_total: -(l.refund_cases * l.cost_per_case)
-    }));
-    await fetch(SURL+'/rest/v1/purchase_lines',{method:'POST',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify(purLines)});
-
-    // 4 — Insert negative inventory_transactions ONLY for items actually in inventory
-    // Items on ordered/partial orders that were never received don't touch inventory —
-    // they get a purchase credit record only (already handled in step 3).
-    // transaction_type stays 'purchase_receipt' so replayWAC picks it up,
-    // but quantity_change is negative so on-hand drops. replayWAC filters
-    // qty > 0 so WAC is unaffected — correct, a refund doesn't change cost/unit.
-    const invTxns = refundLines
-      .filter(l => (l.units_in_inventory||0) > 0)
-      .map(l => ({
-        product_id: l.product_id,
-        transaction_type: 'purchase_receipt',
-        quantity_change: -(l.refund_cases * l.units_per_case),
-        warehouse_quantity_change: -(l.refund_cases * l.units_per_case),
-        unit_cost: l.unit_cost,
-        transaction_date: refundDate,
-        reference_type: 'purchase',
-        reference_id: refundPurId,
-        notes: 'Refund/credit'+(origPur.invoice_number?' — Invoice '+origPur.invoice_number:'')+(notes?' — '+notes:''),
-        created_by: CU?.id
-      }));
-    if(invTxns.length){
-      await fetch(SURL+'/rest/v1/inventory_transactions',{method:'POST',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify(invTxns)});
-    }
-
-    // 5 — Replay WAC for all affected products (on_hand_qty updates; WAC unchanged)
-    const affectedPids = [...new Set(refundLines.map(l=>l.product_id))];
-    for(const pid of affectedPids){ await replayWAC(pid, wh); }
+    const result=await rpcResp.json();
+    if(!result?.ok||!result?.refund_id) throw new Error('Database did not confirm the refund');
 
     closeM('m-refund');
-    toast('Refund posted — '+fmt(creditTotal)+' credit, inventory adjusted','ok');
+    toast((result.duplicate?'Refund already posted — ':'Refund posted — ')+fmt(creditTotal)+' credit','ok');
     await loadProds2();
     renderProds();
     loadPurHistory();
