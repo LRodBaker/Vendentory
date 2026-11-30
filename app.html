@@ -2244,7 +2244,7 @@ async function openEP(id) {
   // Use cached product data — avoids extra DB round trip on every edit click
   let p = AP.find(x => x.id === id || x.product_id === id) || null;
   if(!p){ toast('Product not found in cache — try refreshing the page','err'); return; }
-  if((p.product_type || (p.is_variety_pack?'variety':'individual'))==='individual' && !p.is_variety_pack){
+  if(p.product_type==='individual' && !p.is_variety_pack){
     await v24OpenIndividualForEdit(id);return;
   }
   v23Block('Bulk and variety product editing remains locked pending atomic component handling.');return;
@@ -2409,7 +2409,7 @@ async function v24OpenIndividualForEdit(id){
   try {
     const snapshot=await v24Rpc('read_product_edit_snapshot',{p_product_id:id});
     const p=snapshot?.product;
-    if(!p || p.id!==id || (p.product_type && p.product_type!=='individual') || p.is_variety_pack) throw new Error('Product is not an eligible individual SKU');
+    if(!p || p.id!==id || p.product_type!=='individual' || p.is_variety_pack) throw new Error('Product is not an eligible individual SKU');
     await Promise.all([loadCats(),loadSups()]);
     document.getElementById('mpt').textContent='Edit product';
     document.getElementById('del-prod-btn').style.display='none';
