@@ -400,7 +400,7 @@ body.ro #ro-badge{display:flex!important}
                 <div class="fg"><label class="fl">Invoice number</label><input class="fi" id="pui" placeholder="Optional"></div>
                 <div class="fg"><label class="fl">Date</label><input class="fi" type="date" id="pud"></div>
                 <div class="fg"><label class="fl">Received date</label><input class="fi" type="date" id="purcv"><div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.4">Leave blank to use today when receiving. Set it to the date the goods actually arrived — this is what inventory and the count boundary use.</div></div>
-                <div class="fg"><label class="fl">Status</label><select class="fs" id="pustat" onchange="updPurSaveBtn()"><option value="ordered" selected>Ordered — save now, receive later</option><option value="received">Received — post inventory now</option></select><div id="pustat-hint" style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.4"></div></div>
+                <div class="fg"><label class="fl">Status</label><select class="fs" id="pustat" onchange="updPurSaveBtn()"><option value="draft">Draft — save now, inventory unchanged</option><option value="ordered" selected>Ordered — save now, inventory unchanged</option></select><div id="pustat-hint" style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.4"></div></div>
                 <div class="fg"><label class="fl">Shipping ($)</label><input class="fi" type="number" id="push" value="0" step="0.01" oninput="updPT()"></div>
                 <div class="fg"><label class="fl">Tax ($)</label><input class="fi" type="number" id="putx" value="0" step="0.01" oninput="updPT()"></div>
                 <div class="fg"><label class="fl">Driver tip ($)</label><input class="fi" type="number" id="putip" value="0" step="0.01" oninput="updPT()" placeholder="Sam's driver tip"></div>
@@ -1060,6 +1060,80 @@ let ALT_BARCODES = []; // alternate individual barcodes for a product
 let ALIASES = []; // VMS alias names for import matching
 let _editPurId = null;  // set when editing an existing purchase
 
+// V23 isolated production-source integration pilot. NOT DEPLOYED.
+// Founder must approve an exact release before this switch may be set true.
+const V23_ATOMIC_PURCHASE_RELEASE_ENABLED = false;
+let _v23ReadAuthorized = false;
+let _v23EditExpected = null;
+let _v23PendingRequest = null;
+let _v23WriteBusy = false;
+const _v23NativeFetch = window.fetch.bind(window);
+function v23Block(message) { toast(message || 'This operation is held pending certified accounting recovery.', 'warn'); return; }
+function v23DirectPurchaseWrite(path, method, body, query) {
+  if (method==='GET'||method==='HEAD'||method==='OPTIONS') return false;
+  if (/^\/rest\/v1\/(purchases|purchase_lines|purchase_refunds|purchase_refund_lines)$/.test(path)) return true;
+  if (/^\/rest\/v1\/rpc\/post_supplier_refund$/.test(path)) return true;
+  if (path==='/rest/v1/inventory_transactions') {
+    if (method==='DELETE'||method==='PATCH'||method==='PUT') return true; // protect historical ledger
+    if (method==='POST') {
+      let data; try { data=JSON.parse(typeof body==='string'?body:'null'); }catch(e){return true;}
+      if (!data) return true;
+      const lines=Array.isArray(data)?data:[data];
+      return lines.some(v=>v?.reference_type==='purchase'||v?.transaction_type==='purchase_receipt');
+    }
+  }
+  return false;
+}
+window.fetch = async function v23GuardedFetch(input, init={}) {
+  const rawUrl=typeof input==='string'?input:input?.url;
+  if (rawUrl) {
+    const uri=new URL(rawUrl,window.location.href);
+    const method=String(init?.method||input?.method||'GET').toUpperCase();
+    if (uri.origin===new URL(SURL).origin && v23DirectPurchaseWrite(uri.pathname,method,init?.body,uri.searchParams)) {
+      throw new Error('V23: direct multi-step purchase/inventory write is blocked; use atomic RPC');
+    }
+  }
+  return _v23NativeFetch(input,init);
+};
+async function v23VerifyReadAccess() {
+  if (!CU || !CP?.is_active) return false;
+  const session=(await sb.auth.getSession())?.data?.session;
+  if (!session?.access_token || session.user?.id!==CU.id) return false;
+  const resp=await fetch(SURL+'/rest/v1/rpc/vendentory_prod_read_allowed',{
+    method:'POST',headers:{'apikey':SKEY,'Authorization':'Bearer '+session.access_token,'Content-Type':'application/json'},body:'{}'});
+  return resp.ok && (await resp.json())===true;
+}
+async function v23AuthorizeAndOpen() {
+  _v23ReadAuthorized=false;
+  try {
+    await loadProf();
+    _v23ReadAuthorized=await v23VerifyReadAccess();
+  } catch(e) { console.warn('V23 access authorization failed',e?.message||e); }
+  if (_v23ReadAuthorized) showApp();
+  else {showLogin();showLE('This account has not been authorized to access Vendentory. Contact the administrator.');}
+}
+function v23Uuid() {
+  if (!window.crypto?.randomUUID) throw new Error('Secure browser UUID support required; use HTTPS');
+  return window.crypto.randomUUID();
+}
+function v23Money(value,label) {
+  const n=Number(value);
+  if (!Number.isFinite(n)||n<0) throw new Error('Invalid '+label);
+  if(Math.abs(n-Math.round(n*100)/100)>0.00001) throw new Error(label+' must be in whole cents');
+  return Math.round(n*100)/100;
+}
+function v23ShowPurchaseControls(){
+  const status=document.getElementById('pustat');
+  if (status) {
+    status.innerHTML='<option value="draft">Draft — save without inventory</option><option value="ordered">Ordered — save without inventory</option>';
+    if (!['draft','ordered'].includes(status.value)) status.value='ordered';
+  }
+  const receipt=document.getElementById('purcv'); if(receipt) {receipt.disabled=true;receipt.title='Receipt date is controlled by the separate receiving workflow';}
+  const btn=document.getElementById('savePurBtn');if(btn){btn.disabled=!V23_ATOMIC_PURCHASE_RELEASE_ENABLED;}
+  updPurSaveBtn();
+}
+
+
 // ── Get current auth token (session token if logged in, anon key as fallback) ──
 let _cachedToken = null;
 async function getAuthToken() {
@@ -1146,12 +1220,12 @@ window.addEventListener('DOMContentLoaded', function() {
   setDates();
   waitForSupabase(async function() {
     const { data: { session } } = await sb.auth.getSession();
-    if (session) { CU = session.user; _cachedToken = session.access_token||null; await loadProf(); showApp(); }
+    if (session) { CU = session.user; _cachedToken = session.access_token||null; await v23AuthorizeAndOpen(); }
     else showLogin();
     sb.auth.onAuthStateChange(async (ev, sess) => {
-      if (ev === 'SIGNED_IN') { CU = sess.user; _cachedToken = sess.access_token||null; await loadProf(); showApp(); }
+      if (ev === 'SIGNED_IN') { CU = sess.user; _cachedToken = sess.access_token||null; await v23AuthorizeAndOpen(); }
       if (ev === 'TOKEN_REFRESHED') { _cachedToken = sess?.access_token||null; }
-      if (ev === 'SIGNED_OUT') { CU = null; _cachedToken = null; showLogin(); }
+      if (ev === 'SIGNED_OUT') { CU = null; CP = null; _cachedToken = null; _v23ReadAuthorized=false; _v23EditExpected=null; _v23PendingRequest=null; showLogin(); }
     });
   });
 });
@@ -1165,6 +1239,8 @@ function setDates() {
 
 function showLogin() { document.getElementById('ls').style.display='block'; document.getElementById('app').style.display='none'; }
 function showApp() {
+  if (!_v23ReadAuthorized) {showLogin();return;}
+  v23ShowPurchaseControls();
   // Guard: if the app div is already visible, don't re-run nav/loadAll
   // This prevents TOKEN_REFRESHED or duplicate SIGNED_IN from resetting the current page
   if(document.getElementById('app').style.display==='block') return;
@@ -1189,17 +1265,7 @@ async function doLogin() {
   if(error) showLE(error.message);
 }
 
-async function doSignup() {
-  const n=document.getElementById('sun').value.trim(), e=document.getElementById('sue').value.trim(), p=document.getElementById('sup').value;
-  if(!n||!e||!p){showSE('All fields required');return;}
-  showL('Creating account...');
-  const {data,error} = await sb.auth.signUp({email:e,password:p});
-  hideL();
-  if(error){showSE(error.message);return;}
-  if(data.user) await fetch(SURL+'/rest/v1/user_profiles',{method:'POST',headers:{'apikey':SKEY,'Authorization':'Bearer '+(data.session?.access_token||SKEY),'Content-Type':'application/json','Prefer':'resolution=merge-duplicates,return=minimal'},body:JSON.stringify({id:data.user.id,full_name:n,role:'admin'})});
-  closeM('msu');
-  toast('Account created! Check email to confirm.','ok');
-}
+async function doSignup() { v23Block('Self-signup and administrator provisioning are disabled pending verified user-management approval.'); }
 
 async function doLogout() { await sb.auth.signOut(); }
 
@@ -1280,7 +1346,8 @@ async function loadProf() {
   if(!CU) return;
   const {data} = await dbFetch('user_profiles',{filters:{'id':'eq.'+CU.id},single:true});
   CP = data;
-  const nm=data?.full_name||CU.email, rl=data?.role||'admin';
+  if(!data?.is_active || !['admin','manager','employee'].includes(data.role)) throw new Error('Unauthorized or inactive profile');
+  const nm=data?.full_name||CU.email, rl=data.role;
   document.getElementById('uname').textContent=nm;
   document.getElementById('urole').textContent=rl.charAt(0).toUpperCase()+rl.slice(1);
   document.getElementById('ava').textContent=nm.charAt(0).toUpperCase();
@@ -1290,7 +1357,7 @@ async function loadProf() {
   if(document.getElementById('se')) document.getElementById('se').value=CU.email;
   if(document.getElementById('sro')) document.getElementById('sro').value=rl;
   // Apply read-only mode for non-admin roles
-  window._isReadOnly = ['read_only','viewer','bookkeeper','employee'].includes(rl);
+  window._isReadOnly = !['admin','manager'].includes(rl);
   if(window._isReadOnly){
     document.body.classList.add('ro');
   } else {
@@ -3854,18 +3921,16 @@ function updPL(i,f,v){
 }
 
 function rmPL(i){PL.splice(i,1);renderPL();}
-function clrPur(){_editPurId=null;_RECEIPT_TOTAL=null;PL=[];renderPL();['pui','pun','pud','purcv'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});['push','putx','putip','pufee','pudis'].forEach(id=>document.getElementById(id).value='0');document.getElementById('pustat').value='ordered';const supEl=document.getElementById('pus');if(supEl)supEl.value='';updPurSaveBtn();}
+function clrPur(){_v23EditExpected=null;_v23PendingRequest=null;_editPurId=null;_RECEIPT_TOTAL=null;PL=[];renderPL();['pui','pun','pud','purcv'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});['push','putx','putip','pufee','pudis'].forEach(id=>document.getElementById(id).value='0');document.getElementById('pustat').value='ordered';const supEl=document.getElementById('pus');if(supEl)supEl.value='';updPurSaveBtn();}
 
 function updPurSaveBtn(){
   const s=document.getElementById('pustat').value;
   const btn=document.getElementById('savePurBtn');
-  if(btn) btn.textContent=_editPurId?(s==='ordered'?'✏ Update order':'✏ Update & re-receive'):(s==='ordered'?'Save order':'Save & receive purchase');
-  // Update hint text under the status dropdown
+  if(btn) { btn.textContent=_editPurId?'Update '+(s==='draft'?'draft':'order'):'Save '+(s==='draft'?'draft':'order');btn.disabled=!V23_ATOMIC_PURCHASE_RELEASE_ENABLED||_v23WriteBusy||window._isReadOnly; }
   const hint=document.getElementById('pustat-hint');
-  if(hint){
-    if(s==='ordered') hint.textContent='Inventory will NOT update yet. Go to the back room, scan items in, then mark received to post inventory.';
-    else hint.textContent='Inventory will update immediately when you save.';
-  }
+  if(hint) hint.textContent=V23_ATOMIC_PURCHASE_RELEASE_ENABLED
+    ? 'Atomic save only — inventory, receiving, and WAC remain unchanged.'
+    : 'V23 is a locked candidate. Purchase writes are disabled until the exact production release is approved.';
   // Show/hide cancel-edit button
   let cancelBtn=document.getElementById('cancelEditPurBtn');
   if(_editPurId&&!cancelBtn){cancelBtn=document.createElement('button');cancelBtn.id='cancelEditPurBtn';cancelBtn.className='btn';cancelBtn.textContent='Cancel edit';cancelBtn.onclick=()=>{clrPur();toast('Edit cancelled','ok');};btn.insertAdjacentElement('afterend',cancelBtn);}
@@ -3885,8 +3950,8 @@ async function checkOverdueOrders(){
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:0.5px solid #FCA5A5;flex-wrap:wrap">
         <span><strong>${p.suppliers?.name||'Unknown'}</strong> ordered ${fmtD(p.purchase_date)} &mdash; <strong style="color:#991B1B">${days(p.purchase_date)} days ago</strong></span>
         <div style="display:flex;gap:6px">
-          <button class="btn btn-sm btn-p" onclick="markPurReceived('${p.id}')">Mark received</button>
-          <button class="btn btn-sm btn-d" data-pid="${p.id}" data-plabel="${(p.suppliers?.name||'this order').replace(/"/g,'&quot;')}" data-action="del-pur">Delete</button>
+          <button class="btn btn-sm btn-p" disabled title="Receiving is blocked pending Physical Count and costing acceptance">Receive held</button>
+          <button class="btn btn-sm btn-d" data-pid="${p.id}" data-plabel="${(p.suppliers?.name||'this order').replace(/"/g,'&quot;')}" disabled title="Purchase deletion is blocked until history-safe deletion is certified">Delete</button>
         </div>
       </div>`).join('');
     banner.style.display='block';
@@ -3894,129 +3959,9 @@ async function checkOverdueOrders(){
 }
 
 // openReceiveOrder now routes to scan-to-receive
-function openReceiveOrder(id) {
-  if(!id||id==='null'||id==='undefined'){toast('Could not determine order ID — please refresh and try again','err');return;}
-  openSTR(id);
-}
+function openReceiveOrder(...args) { return v23Block("openReceiveOrder is disabled until its accounting-safe workflow is certified."); }
 
-// ─── SCAN-TO-RECEIVE ─────────────────────────────────────────────────────────
-let _strPurId = null;     // purchase being received
-let _strLines = [];       // [{product_id,name,barcode,unit_cost,line_id,cases_ordered,cases_confirmed,units_per_case,already_posted}]
-
-async function openSTR(purchaseId) {
-  _strPurId = purchaseId;
-  _strLines = [];
-
-  showL('Loading order...');
-  const tok = await getAuthToken();
-  const wh = {'apikey':SKEY,'Authorization':'Bearer '+tok};
-
-  // Load purchase header
-  const purResp = await fetch(
-    SURL+'/rest/v1/purchases?id=eq.'+purchaseId+'&select=*,suppliers(name)',
-    {headers:wh}
-  );
-  const purs = purResp.ok ? await purResp.json() : [];
-  const pur = purs[0];
-  if(!pur){ hideL(); toast('Purchase not found','err'); return; }
-
-  // Load purchase lines with product barcode and cases
-  const linesResp = await fetch(
-    SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+purchaseId
-      +'&select=id,product_id,units_received,unit_cost,cases,products(id,name,barcode,average_cost)',
-    {headers:wh}
-  );
-  const lines = linesResp.ok ? await linesResp.json() : [];
-
-  // Load already-posted inventory transactions for this purchase (partial receipts)
-  const txnResp = await fetch(
-    SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&reference_id=eq.'+purchaseId
-      +'&transaction_type=eq.purchase_receipt&select=product_id,quantity_change',
-    {headers:wh}
-  );
-  const postedTxns = txnResp.ok ? await txnResp.json() : [];
-  // Sum already-posted units per product (keyed by product_id as stored in inventory_transactions)
-  const postedMap = {};
-  for(const t of postedTxns){
-    postedMap[t.product_id] = (postedMap[t.product_id]||0) + Math.abs(t.quantity_change);
-  }
-
-  hideL();
-
-  if(!lines.length){
-    toast('No line items on this order — add products first','err');
-    return;
-  }
-
-  // For variety/bulk packs, already-posted units live on component product IDs, not the parent.
-  // Fetch components for all lines so we can look up posted units correctly.
-  const compMap = {}; // pack_product_id -> [{ component_product_id, qty_per_pack }]
-  await Promise.all(lines.map(async l=>{
-    const cr = await fetch(
-      SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack',
-      {headers:wh}
-    );
-    const comps = cr.ok ? await cr.json() : [];
-    if(comps.length) compMap[l.product_id] = comps;
-  }));
-
-  _strLines = lines.map(l=>{
-    const casesOrdered = l.cases || 1;
-    const unitsPerCase = casesOrdered > 0 ? Math.round(l.units_received / casesOrdered) : l.units_received;
-
-    // For packs: infer already-posted cases from the first component's posted units
-    let alreadyPostedCases = 0;
-    const comps = compMap[l.product_id];
-    if(comps && comps.length){
-      const tip = comps.reduce((s,x)=>s+x.qty_per_pack, 0);
-      const firstComp = comps[0];
-      const postedOnComp = postedMap[firstComp.component_product_id] || 0;
-      // Each case contributes (qty_per_pack/tip * unitsPerCase) units to this component
-      const unitsPerCaseOnComp = tip > 0 ? Math.round(unitsPerCase * (firstComp.qty_per_pack / tip)) : unitsPerCase;
-      alreadyPostedCases = unitsPerCaseOnComp > 0 ? Math.round(postedOnComp / unitsPerCaseOnComp) : 0;
-    } else {
-      const alreadyPostedUnits = postedMap[l.product_id] || 0;
-      alreadyPostedCases = unitsPerCase > 0 ? Math.round(alreadyPostedUnits / unitsPerCase) : 0;
-    }
-
-    return {
-      line_id:         l.id,
-      product_id:      l.product_id,
-      name:            l.products?.name || 'Unknown',
-      barcode:         l.products?.barcode || '',
-      unit_cost:       l.unit_cost,
-      cases_ordered:   casesOrdered,
-      cases_confirmed: alreadyPostedCases,  // pre-fill from already-posted partial receipts
-      units_per_case:  unitsPerCase,
-      already_posted:  alreadyPostedCases,  // track what was posted in prior sessions
-    };
-  });
-
-  // Filter out fully received lines when reopening a partial order
-  const hasPartial = _strLines.some(l=>l.already_posted > 0);
-  if(hasPartial){
-    _strLines = _strLines.filter(l=>l.cases_confirmed < l.cases_ordered);
-    if(!_strLines.length){
-      hideL();
-      toast('All items already received for this order','ok');
-      return;
-    }
-  }
-
-  // Populate modal
-  const rcvdEl = document.getElementById('str-rcvd');
-  if(rcvdEl) rcvdEl.value = new Date().toISOString().slice(0,10);
-  document.getElementById('str-header').textContent =
-    (pur.suppliers?.name||'Unknown supplier') + ' · ' + fmtD(pur.purchase_date) +
-    (pur.invoice_number ? ' · Invoice: '+pur.invoice_number : '');
-  document.getElementById('str-bc').value = '';
-  document.getElementById('str-bc-err').style.display = 'none';
-  document.getElementById('str-search-drop').style.display = 'none';
-
-  strRenderLines();
-  openM('m-str');
-  setTimeout(()=>document.getElementById('str-bc').focus(), 300);
-}
+async function openSTR(...args) { return v23Block("openSTR is disabled until its accounting-safe workflow is certified."); }
 
 function closeSTR() {
   closeM('m-str');
@@ -4192,322 +4137,14 @@ function strConfirmIdx(idx) {
 // Alias — called from camera scan and Enter key
 function strScanSubmit() { strScanBarcode(); }
 
-async function strPostPartial() {
-  const anyConfirmed = _strLines.some(l=>l.cases_confirmed > 0);
-  if(!anyConfirmed){ toast('Scan at least one item before posting','err'); return; }
-  const unfinished = _strLines.filter(l=>l.cases_confirmed < l.cases_ordered);
-  const confirmed = _strLines.filter(l=>l.cases_confirmed > 0);
-  const answer = await showImportDecision(
-    '⚠️ Post Partial Receipt',
-    `<div style="margin-bottom:12px">Post inventory for <strong>${confirmed.length} confirmed item(s)</strong> and leave the order open for the remaining <strong>${unfinished.length} item(s)</strong>?</div>
-    <div style="font-size:12px;color:var(--gray-400)">The order will stay in "Partial" status. You can come back to receive the rest.</div>`,
-    [{label:'Post partial receipt', value:'yes', style:'background:var(--amber);color:#fff;border-color:var(--amber)'},
-     {label:'Cancel', value:'no', style:''}]
-  );
-  if(answer !== 'yes') return;
-  await strDoPost(false);
-}
+async function strPostPartial(...args) { return v23Block("strPostPartial is disabled until its accounting-safe workflow is certified."); }
 
-async function strPostReceive() {
-  const allConfirmed = _strLines.every(l=>l.cases_confirmed>=l.cases_ordered);
-  if(!allConfirmed){ toast('Confirm all items before posting — or use "Post partial receipt"','err'); return; }
+async function strPostReceive(...args) { return v23Block("strPostReceive is disabled until its accounting-safe workflow is certified."); }
 
-  const answer = await showImportDecision(
-    '📦 Post Receipt',
-    `<div style="margin-bottom:12px">Post receipt for all <strong>${_strLines.length} items</strong> and close the order?</div>
-    <div style="font-size:12px;color:var(--gray-400)">This will update inventory and mark the order fully received.</div>`,
-    [
-      {label:'✅ Yes — post receipt & close order', value:'ok', style:'btn-p'},
-      {label:'Cancel', value:'cancel', style:''}
-    ]
-  );
-  if(answer !== 'ok') return;
-  await strDoPost(true);
-}
+async function strDoPost(...args) { return v23Block("strDoPost is disabled until its accounting-safe workflow is certified."); }
 
-async function strDoPost(closeOrder) {
-  const purId = _strPurId;
-  showL(closeOrder ? 'Posting receipt...' : 'Posting partial receipt...');
-  try {
-    const tok = await getAuthToken();
-    const wh = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
+async function markPurReceived(...args) { return v23Block("markPurReceived is disabled until its accounting-safe workflow is certified."); }
 
-    // Only post lines that have newly confirmed cases (cases_confirmed > already_posted)
-    const linesToPost = _strLines.filter(l=>l.cases_confirmed > l.already_posted);
-    if(!linesToPost.length){ hideL(); toast('Nothing new to post','err'); return; }
-
-    // ── PRE-COUNT WALL ────────────────────────────────────────────────────────
-    // Scanning to receive a purchase dated before the last physical count posts
-    // inventory on top of a count that already includes those units — a silent
-    // double-count. The other three receive paths guard this; this one did not.
-    // Block and redirect to Purchases, where markPurReceived() asks whether the
-    // goods were included in the count rather than assuming either way.
-    const {data:strPurHdr} = await dbFetch('purchases',{select:'purchase_date,received_date',filters:{'id':'eq.'+purId}});
-    const strPurchaseDate = strPurHdr && strPurHdr[0] ? strPurHdr[0].purchase_date : null;
-    const strRcvExisting  = strPurHdr && strPurHdr[0] ? strPurHdr[0].received_date : null;
-    // B3: the wall tests the RECEIPT date, falling back to purchase_date when null.
-    const strTypedForWall = (document.getElementById('str-rcvd')?.value || '').trim() || null;
-    const strPurDate = strTypedForWall || strRcvExisting || strPurchaseDate;
-    const strLastCount = await getLastCountDate();
-    if(strLastCount === COUNT_DATE_UNKNOWN){
-      hideL();
-      const go = await showImportDecision('\u26A0 Count date unavailable',
-        '<div style="margin-bottom:12px">Vendentory could not read the date of your last physical count, so it cannot check whether these goods were already counted.</div>'+
-        '<div style="background:var(--gray-50);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--gray-600)">If this delivery arrived <strong>after</strong> your last count, posting is safe. If it arrived <strong>before</strong> and was already counted, posting will double-count it.</div>',
-        [{label:'Cancel \u2014 check first',value:'no',style:''},{label:'Post anyway \u2014 it arrived after my last count',value:'yes',style:'btn-p'}]);
-      if(go!=='yes'){ toast('Receipt cancelled','warn'); return; }
-      showL('Posting receipt...');
-    }
-    else if(strPurDate && strLastCount && strPurDate < strLastCount){
-      hideL();
-      toast('\u26D4 Blocked \u2014 purchase dated '+fmtD(strPurDate)+' is before your last count on '+fmtD(strLastCount)+'. Receive it from the Purchases screen, which will ask whether these units were already counted.','err');
-      return;
-    }
-    // ── END PRE-COUNT WALL ────────────────────────────────────────────────────
-
-    const invTxns = [];
-    const wacUpdates = [];
-    const now = new Date().toISOString();
-    // B3: receipts carry the date the goods arrived, not entry time.
-    // Reuse an existing received_date — never overwrite it.
-    // B4: the date on the receive modal is deliberate user intent and outranks
-    // the stored value. It defaults to today, so the normal case needs no action.
-    const strRcvTyped = (document.getElementById('str-rcvd')?.value || '').trim() || null;
-    const strRcvDate  = strRcvTyped || strRcvExisting || now.slice(0,10);
-    const strRcvStamp = new Date(strRcvDate+'T12:00:00').toISOString();
-
-    for(const l of linesToPost){
-      const newCases = l.cases_confirmed - l.already_posted;
-      const totalUnits = newCases * l.units_per_case;
-      const note = closeOrder
-        ? 'Received order '+purId.slice(0,8)
-        : 'Partial receipt '+purId.slice(0,8)+' ('+newCases+' of '+l.cases_ordered+' cases)';
-
-      // Fetch components — variety/bulk packs must explode to individual products
-      const compResp = await fetch(
-        SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack',
-        {headers:wh}
-      );
-      // A3: a failed read is not "no components". Posting on that assumption puts
-      // units on the pack instead of exploding them into the components that sell.
-      if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links for a line \u2014 receipt cancelled so units are not posted to the wrong product. Try again.','err'); return; }
-      const comps = await compResp.json();
-      const lineProd = AP.find(p=>p.id===l.product_id||p.product_id===l.product_id);
-      if(!comps.length && (lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')){
-        hideL(); toast('⛔ Bulk/variety product “'+(lineProd?.name||l.product_id)+'” has no component setup. Receipt cancelled before inventory could post to the pack record.','err'); return;
-      }
-      const expectedPackQty=(lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')?(parseInt(lineProd?._qty_per_pack)||0):0;
-      if(expectedPackQty>0 && Math.abs((parseFloat(l.units_per_case)||0)-expectedPackQty)>0.001){
-        hideL(); toast('⛔ Pack quantity mismatch for “'+(lineProd?.name||l.product_id)+'”: purchase line says '+l.units_per_case+' units/case but product setup says '+expectedPackQty+'. Edit the purchase line before receiving.','err'); return;
-      }
-
-      if(comps.length){
-        // Variety/bulk pack — distribute units proportionally across components
-        const tip = comps.reduce((s,x)=>s+x.qty_per_pack, 0);
-        for(const c of comps){
-          const cu = tip > 0 ? Math.round(totalUnits * (c.qty_per_pack / tip)) : totalUnits;
-          invTxns.push({
-            product_id: c.component_product_id,
-            transaction_type: 'purchase_receipt',
-            transaction_date: strRcvStamp,
-            quantity_change: cu,
-            warehouse_quantity_change: cu,
-            unit_cost: l.unit_cost,
-            reference_type: 'purchase',
-            reference_id: purId,
-            notes: note,
-            created_by: CU?.id
-          });
-          wacUpdates.push({product_id: c.component_product_id, unit_cost: l.unit_cost});
-        }
-      } else {
-        // Individual product — post directly
-        invTxns.push({
-          product_id: l.product_id,
-          transaction_type: 'purchase_receipt',
-          transaction_date: strRcvStamp,
-          quantity_change: totalUnits,
-          warehouse_quantity_change: totalUnits,
-          unit_cost: l.unit_cost,
-          reference_type: 'purchase',
-          reference_id: purId,
-          notes: note,
-          created_by: CU?.id
-        });
-        wacUpdates.push({product_id: l.product_id, unit_cost: l.unit_cost});
-      }
-    }
-
-    // Insert inventory transactions
-    const txnResp = await fetch(SURL+'/rest/v1/inventory_transactions',{
-      method:'POST', headers:{...wh,'Prefer':'return=minimal'}, body:JSON.stringify(invTxns)
-    });
-    if(!txnResp.ok){ hideL(); toast('Error posting inventory','err'); return; }
-
-    // Replay WAC from DB for every affected product (same as savePur — no stale cache math)
-    const wacProductIds = [...new Set(wacUpdates.map(u=>u.product_id))];
-    await Promise.allSettled(wacProductIds.map(pid=>replayWAC(pid,wh)));
-
-    // Update purchase status
-    const newStatus = closeOrder ? 'received' : 'partial';
-    await fetch(SURL+'/rest/v1/purchases?id=eq.'+purId,{
-      method:'PATCH', headers:{...wh,'Prefer':'return=minimal'},
-      body:JSON.stringify({status:newStatus, updated_at:now, received_date:strRcvDate})
-    });
-
-    hideL();
-    closeSTR();
-    toast(closeOrder ? 'Order received! Inventory updated.' : '⚠️ Partial receipt posted — order left open for remaining items.', 'ok');
-    await loadProds2();
-    loadPurHistory();
-    checkOverdueOrders();
-  } catch(e){
-    hideL();
-    toast('Error posting receipt: '+e.message,'err');
-    console.error('strDoPost error:',e);
-  }
-}
-// ─────────────────────────────────────────────────────────────────────────────
-
-
-async function markPurReceived(id){
-  showL('Processing receipt...');
-  try {
-    const tok=await getAuthToken();
-    const wh={'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
-
-    // Guard: check if inventory transactions already exist for this purchase.
-    const existCheck=await fetch(SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&reference_id=eq.'+id+'&select=id&limit=1',{headers:wh});
-    const existRows=existCheck.ok?await existCheck.json():[];
-    if(existRows.length>0){
-      await fetch(SURL+'/rest/v1/purchases?id=eq.'+id,{method:'PATCH',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify({status:'received',updated_at:new Date().toISOString()})});
-      hideL();
-      toast('Order marked received!','ok');
-      await loadProds2(); loadPurHistory(); checkOverdueOrders();
-      return;
-    }
-
-    // Load the purchase lines
-    const {data:lines}=await dbFetch('purchase_lines',{select:'*',filters:{'purchase_id':'eq.'+id}});
-    if(!lines||!lines.length){hideL();toast('No lines found on this purchase','err');return;}
-
-    // ── PRE-COUNT WALL: PURCHASE RECEIPT ──────────────────────────────────────
-    // If this purchase's date is before the last physical count, the count already
-    // captured those units physically. Posting inventory would inflate on-hand.
-    // We still mark it received for bookkeeping/WAC purposes — just skip inv txns.
-    const {data:purHdr}=await dbFetch('purchases',{select:'purchase_date,received_date',filters:{'id':'eq.'+id}});
-    const purchaseDate=purHdr&&purHdr[0]?purHdr[0].purchase_date:null;
-    const rcvExisting=purHdr&&purHdr[0]?purHdr[0].received_date:null;
-    // B3: the wall tests the RECEIPT date, falling back to purchase_date when null.
-    const purDate = rcvExisting || purchaseDate;
-    const lastCount=await getLastCountDate();
-    if(lastCount === COUNT_DATE_UNKNOWN){
-      hideL();
-      const go = await showImportDecision('\u26A0 Count date unavailable',
-        '<div style="margin-bottom:12px">Vendentory could not read the date of your last physical count, so it cannot check whether these goods were already counted.</div>'+
-        '<div style="background:var(--gray-50);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--gray-600)">If this delivery arrived <strong>after</strong> your last count, posting is safe. If it arrived <strong>before</strong> and was already counted, posting will double-count it.</div>',
-        [{label:'Cancel \u2014 check first',value:'no',style:''},{label:'Post anyway \u2014 it arrived after my last count',value:'yes',style:'btn-p'}]);
-      if(go!=='yes'){ toast('Receipt cancelled','warn'); return; }
-      showL('Processing receipt...');
-    }
-    const preCount = !!(purDate && lastCount && lastCount !== COUNT_DATE_UNKNOWN && purDate < lastCount);
-    if(preCount){
-      // Ask the user — don't assume. They may have received goods that were
-      // NOT included in the physical count and need inventory posted.
-      hideL();
-      const answer = await showImportDecision(
-        '📦 Pre-Count Purchase',
-        `<div style="margin-bottom:12px">This purchase is dated <strong>${fmtD(purchaseDate)}</strong>, before your last count on <strong>${fmtD(lastCount)}</strong>.</div>
-        <div style="margin-bottom:12px">Were these items included in your <strong>${fmtD(lastCount)}</strong> physical count?</div>
-        <div style="background:var(--gray-50);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--gray-600)">
-          <strong>Yes</strong> — inventory stays as counted. Bookkeeping and WAC updated only.<br><br>
-          <strong>No</strong> — items arrived after or were missed in the count. Inventory will be increased.
-        </div>`,
-        [
-          {label:'✅ Yes — items were in my count (bookkeeping only)', value:'yes', style:''},
-          {label:'📦 No — items were NOT in my count (post to inventory)', value:'no', style:'btn-p'}
-        ]
-      );
-      if(answer === 'yes'){
-        // Bookkeeping + WAC only — inventory NOT adjusted
-        showL('Updating bookkeeping...');
-        await fetch(SURL+'/rest/v1/purchases?id=eq.'+id,{method:'PATCH',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify({status:'received',updated_at:new Date().toISOString()})});
-        const wacProductIds=[];
-        for(const l of lines){
-          const compResp=await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack',{headers:wh});
-          if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links \u2014 stopped before updating costs on the wrong product. Try again.','err'); return; }
-          const comps=await compResp.json();
-          if(comps.length){comps.forEach(c=>wacProductIds.push(c.component_product_id));}
-          else{wacProductIds.push(l.product_id);}
-        }
-        await Promise.allSettled([...new Set(wacProductIds)].map(pid=>replayWAC(pid,wh)));
-        hideL();
-        toast('\u26A0 Purchase dated '+purchaseDate+' marked received — bookkeeping updated, inventory unchanged (items were in your '+lastCount+' count).','warn');
-        await loadProds2(); loadPurHistory(); checkOverdueOrders();
-        return;
-      } else if(answer === 'no'){
-        // Fall through to normal inventory posting below
-        showL('Processing receipt...');
-      } else {
-        // User closed modal — cancel
-        toast('Receipt cancelled','warn');
-        return;
-      }
-    }
-    // ── END PRE-COUNT WALL ────────────────────────────────────────────────────
-
-    const invNote='Received order '+id.slice(0,8);
-    // B3: stamp receipts with the receipt date. Reuse existing — never overwrite.
-    const mprRcvDate  = rcvExisting || new Date().toISOString().slice(0,10);
-    const mprRcvStamp = new Date(mprRcvDate+'T12:00:00').toISOString();
-    const invTxns=[];const wacUpdates=[];
-    for(const l of lines){
-      const compResp=await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack',{headers:wh});
-      if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links for a line \u2014 receipt cancelled so units are not posted to the wrong product. Try again.','err'); return; }
-      const comps=await compResp.json();
-      const lineProd=AP.find(p=>p.id===l.product_id||p.product_id===l.product_id);
-      if(!comps.length && (lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')){
-        hideL(); toast('⛔ Bulk/variety product “'+(lineProd?.name||l.product_id)+'” has no component setup. Receipt cancelled before inventory could post to the pack record.','err'); return;
-      }
-      const expectedPackQty=(lineProd?.product_type==='bulk'||lineProd?.product_type==='variety')?(parseInt(lineProd?._qty_per_pack)||0):0;
-      const storedUnitsPerCase=(parseFloat(l.cases)||0)>0?(parseFloat(l.units_received)||0)/(parseFloat(l.cases)||1):0;
-      if(expectedPackQty>0 && Math.abs(storedUnitsPerCase-expectedPackQty)>0.001){
-        hideL(); toast('⛔ Pack quantity mismatch for “'+(lineProd?.name||l.product_id)+'”: purchase line says '+storedUnitsPerCase+' units/case but product setup says '+expectedPackQty+'. Edit the purchase line before receiving.','err'); return;
-      }
-      if(comps.length){
-        const tip=comps.reduce((s,x)=>s+x.qty_per_pack,0);
-        for(const c of comps){
-          const tu = tip > 0 ? Math.round(l.units_received * (c.qty_per_pack / tip)) : l.units_received;
-          const uc = l.unit_cost;
-          invTxns.push({product_id:c.component_product_id,transaction_type:'purchase_receipt',transaction_date:mprRcvStamp,quantity_change:tu,warehouse_quantity_change:tu,unit_cost:uc,reference_type:'purchase',reference_id:id,notes:invNote,created_by:CU?.id});
-          wacUpdates.push({product_id:c.component_product_id,units:tu,unit_cost:uc});
-        }
-      } else {
-        invTxns.push({product_id:l.product_id,transaction_type:'purchase_receipt',transaction_date:mprRcvStamp,quantity_change:l.units_received,warehouse_quantity_change:l.units_received,unit_cost:l.unit_cost,reference_type:'purchase',reference_id:id,notes:invNote,created_by:CU?.id});
-        wacUpdates.push({product_id:l.product_id,units:l.units_received,unit_cost:l.unit_cost});
-      }
-    }
-    if(invTxns.length){
-      const txnResp=await fetch(SURL+'/rest/v1/inventory_transactions',{method:'POST',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify(invTxns)});
-      if(!txnResp.ok){hideL();toast('Error posting inventory transactions — please try again','err');return;}
-    }
-    // Replay WAC — run in parallel for speed, catch individual failures without aborting
-    const wacProductIds=[...new Set(wacUpdates.map(u=>u.product_id))];
-    await Promise.allSettled(wacProductIds.map(pid=>replayWAC(pid,wh)));
-    await fetch(SURL+'/rest/v1/purchases?id=eq.'+id,{method:'PATCH',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify({status:'received',updated_at:new Date().toISOString(),received_date:mprRcvDate})});
-    hideL();
-    toast('Order received! Inventory updated.','ok');
-    await loadProds2();
-    await loadPurHistory();
-    checkOverdueOrders();
-  } catch(e) {
-    hideL();
-    toast('Error receiving order: '+e.message,'err');
-    console.error('markPurReceived error:',e);
-  }
-}
-
-// ── AI PURCHASE IMPORT ───────────────────────────────────────────────────────
 function openAIImport() {
   clrPur(); // always start fresh before an AI import
   document.getElementById('ai-import-file').click();
@@ -4951,17 +4588,17 @@ async function loadPurHistory(){
         <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
           <div style="font-size:16px;font-weight:700;font-family:var(--font-head)">${fmt(p.total_amount)}</div>
           ${isOrdered
-            ?`<button class="btn btn-sm btn-p" data-pid="${p.id}" data-action="receive-pur">&#10003; Receive order</button>`
+            ?`<button class="btn btn-sm btn-p" data-pid="${p.id}" disabled title="Receiving is held until certified count and costing">&#10003; Receive order</button>`
             :isPartial
-            ?`<button class="btn btn-sm" data-pid="${p.id}" data-action="receive-pur" style="background:var(--amber-light);color:var(--amber);border-color:var(--amber)">&#9888; Receive rest</button>`
+            ?`<button class="btn btn-sm" data-pid="${p.id}" disabled title="Receiving is held until certified count and costing" style="background:var(--amber-light);color:var(--amber);border-color:var(--amber)">&#9888; Receive rest</button>`
             :p.status==='refund'
             ?`<span style="font-size:11px;color:var(--red);font-weight:600;display:flex;align-items:center;gap:3px">&#8617; Credit/Refund</span>`
             :`<span style="font-size:11px;color:var(--green);font-weight:600;display:flex;align-items:center;gap:3px">&#10003; Received</span>`
           }
-          <button class="btn btn-sm" data-pid="${p.id}" data-action="edit-pur" title="${isOrdered?'Edit this order — change quantities or remove items before receiving. Inventory will not post until you mark it received.':'Edit this receipt — adjust quantities if an item was missing, backordered, or refunded. Inventory will be reversed and re-posted with your changes.'}">&#9998; Edit</button>
-          ${(p.status!=='refund')?`<button class="btn btn-sm" data-pid="${p.id}" data-action="refund-pur" title="Issue a credit or return against this purchase" style="background:var(--red-light);color:var(--red);border-color:var(--red)">&#8617; Refund</button>`:''}
+          ${isOrdered?`<button class="btn btn-sm" data-pid="${p.id}" data-action="edit-pur" title="Edit Draft/Ordered purchase atomically; inventory unchanged">&#9998; Edit</button>`:`<span class="tm" title="Historical received/refund/partial purchases are read-only until accounting reconciliation">History locked</span>`}
+          ${(p.status!=='refund')?`<button class="btn btn-sm" data-pid="${p.id}" disabled title="Supplier refunds are held pending protected accounting workflow" title="Issue a credit or return against this purchase" style="background:var(--red-light);color:var(--red);border-color:var(--red)">&#8617; Refund</button>`:''}
           <button class="btn btn-sm" data-pid="${p.id}" data-action="detail-pur">&#9658; Details</button>
-          <button class="btn btn-sm btn-d" data-pid="${p.id}" data-plabel="${(p.suppliers?.name||'this purchase').replace(/"/g,'&quot;')}" data-action="del-pur" title="Delete">&#128465;</button>
+          <button class="btn btn-sm btn-d" data-pid="${p.id}" data-plabel="${(p.suppliers?.name||'this purchase').replace(/"/g,'&quot;')}" disabled title="Purchase deletion is blocked until history-safe deletion is certified" title="Delete">&#128465;</button>
         </div>
       </div>
       <div id="phl-${p.id}" style="display:none;margin-top:10px"></div>
@@ -5055,156 +4692,9 @@ function togglePurGroup(gid, header){
   if(header)header.style.background=open?'var(--white)':'var(--gray-50)';
 }
 
-async function deletePurchase(id, label) {
-  if(!confirm('Delete purchase from ' + label + '?\n\nThis will also reverse any inventory transactions linked to this purchase. This cannot be undone.')) return;
-  showL('Deleting purchase...');
-  try {
-    const tok = await getAuthToken();
-    const h = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json','Prefer':'return=minimal'};
+async function deletePurchase(...args) { return v23Block("deletePurchase is disabled until its accounting-safe workflow is certified."); }
 
-    // Step 1 — delete linked inventory transactions (may be zero rows — that is fine)
-    const dr1 = await fetch(SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&reference_id=eq.'+id, {method:'DELETE',headers:h});
-    if(!dr1.ok && dr1.status !== 404) {
-      let msg=''; try{ const j=await dr1.json(); msg=j.message||''; }catch(e){}
-      hideL(); toast('Could not delete inventory transactions ('+dr1.status+(msg?': '+msg:'')+')', 'err'); return;
-    }
-
-    // Step 2 — fetch lines first (need product IDs for WAC replay after delete), then delete
-    const linesResp = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+id+'&select=product_id', {headers:h});
-    const lines = linesResp.ok ? await linesResp.json() : [];
-    const dr2 = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+id, {method:'DELETE',headers:h});
-    if(!dr2.ok && dr2.status !== 404) {
-      let msg=''; try{ const j=await dr2.json(); msg=j.message||''; }catch(e){}
-      hideL(); toast('Could not delete purchase lines ('+dr2.status+(msg?': '+msg:'')+')', 'err'); return;
-    }
-
-    // Step 3 — delete the purchase header itself
-    const dr3 = await fetch(SURL+'/rest/v1/purchases?id=eq.'+id, {method:'DELETE',headers:h});
-    if(!dr3.ok) {
-      let msg='';
-      try{ const j=await dr3.json(); msg=j.message||j.hint||j.details||JSON.stringify(j); }catch(e){}
-      hideL();
-      toast('Could not delete purchase ('+dr3.status+(msg?': '+msg:'')+')', 'err');
-      return;
-    }
-
-    hideL();
-    // Rerun WAC for all products on this purchase — their average_cost
-    // still reflects the deleted purchase until replayed
-    const affectedProds=[...new Set((lines||[]).map(l=>l.product_id).filter(Boolean))];
-    if(affectedProds.length){
-      const tok2=await getAuthToken();
-      const wh2={'apikey':SKEY,'Authorization':'Bearer '+tok2,'Content-Type':'application/json'};
-      for(const pid of affectedProds){ await replayWAC(pid,wh2); }
-    }
-    toast('Purchase deleted and costs recalculated', 'ok');
-    await loadProds2();
-    loadPurHistory();
-  } catch(e) {
-    hideL();
-    toast('Delete failed: '+e.message, 'err');
-  }
-}
-
-// ─── CREDIT / REFUND ─────────────────────────────────────────────────────────
-let _refundPurId = null;
-let _refundLines = [];
-let _refundIdempotencyKey = null;
-
-async function openRefundModal(id) {
-  showL('Loading purchase...');
-  try {
-    const tok = await getAuthToken();
-    const wh = {'apikey':SKEY,'Authorization':'Bearer '+tok};
-
-    // Load purchase header
-    const pResp = await fetch(SURL+'/rest/v1/purchases?id=eq.'+id+'&select=id,purchase_date,invoice_number,status,total_amount,suppliers(name)',{headers:wh});
-    if(!pResp.ok) throw new Error('Could not load purchase');
-    const pArr = await pResp.json();
-    const pur = pArr[0];
-    if(!pur) throw new Error('Purchase not found');
-
-    // Load purchase lines — all statuses (ordered, partial, received)
-    const lResp = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+id+'&select=id,product_id,cases,cost_per_case,units_received,unit_cost,line_total,products(id,name,product_type)',{headers:wh});
-    if(!lResp.ok) throw new Error('Could not load purchase lines');
-    const lines = await lResp.json();
-
-    // Load actual units posted to inventory for this purchase (the real received qty)
-    // This handles ordered/partial orders where only some items physically arrived
-    const txnResp = await fetch(
-      SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&reference_id=eq.'+id
-        +'&transaction_type=eq.purchase_receipt&select=product_id,quantity_change',
-      {headers:wh}
-    );
-    if(!txnResp.ok) throw new Error('Could not load receipt transactions');
-    const txns = await txnResp.json();
-    const receivedMap = {};
-    for(const t of txns){
-      const q = parseFloat(t.quantity_change)||0;
-      if(q > 0) receivedMap[t.product_id] = (receivedMap[t.product_id]||0) + q;
-    }
-
-    const compMap = {};
-    await Promise.all(lines.map(async l=>{
-      const cr = await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack,products!product_components_component_product_id_fkey(id,name)',{headers:wh});
-      if(!cr.ok) throw new Error('Could not load component mapping for '+(l.products?.name||l.product_id));
-      compMap[l.product_id] = await cr.json();
-    }));
-
-    const priorResp = await fetch(SURL+'/rest/v1/purchase_refund_lines?select=original_purchase_line_id,cases_credited&original_purchase_line_id=in.('+lines.map(l=>l.id).join(',')+')',{headers:wh});
-    if(!priorResp.ok) throw new Error('Refund migration is not deployed or refund history could not be loaded');
-    const priorRows = await priorResp.json();
-    const priorMap = {};
-    for(const r of priorRows) priorMap[r.original_purchase_line_id]=(priorMap[r.original_purchase_line_id]||0)+(parseFloat(r.cases_credited)||0);
-
-    hideL();
-    _refundPurId = id;
-    _refundIdempotencyKey = crypto.randomUUID();
-
-    // Header info
-    const supName = pur.suppliers?.name || 'Unknown supplier';
-    const invLabel = pur.invoice_number ? ' · Invoice: '+pur.invoice_number : '';
-    const statusLabel = pur.status === 'ordered' ? ' · <span style="color:var(--amber);font-weight:600">Ordered — only items already in inventory can reduce stock</span>'
-                      : pur.status === 'partial' ? ' · <span style="color:var(--amber);font-weight:600">Partial receipt</span>'
-                      : '';
-    document.getElementById('m-refund-header').innerHTML =
-      '<strong>Original purchase:</strong> '+supName+' · '+fmtD(pur.purchase_date)+invLabel+statusLabel+
-      '<br><strong>Original total:</strong> '+fmt(pur.total_amount);
-
-    // Default refund date to today
-    document.getElementById('refund-date').value = new Date().toISOString().split('T')[0];
-    document.getElementById('refund-notes').value = '';
-    document.getElementById('refund-reference').value = '';
-
-    _refundLines = lines.map(l => {
-      const casesOrdered = parseInt(l.cases) || 1;
-      const unitsReceived = parseInt(l.units_received) || 0;
-      const unitsPerCase = casesOrdered > 0 ? Math.round(unitsReceived / casesOrdered) : unitsReceived;
-      const costPerCase = parseFloat(l.cost_per_case) || (parseFloat(l.unit_cost)||0) * unitsPerCase;
-      const comps = compMap[l.product_id]||[];
-      const inventoryProductId = comps.length===1 ? comps[0].component_product_id : l.product_id;
-      const inventoryProductName = comps.length===1 ? (comps[0].products?.name||inventoryProductId) : (l.products?.name||l.product_id);
-      const inInventoryUnits = receivedMap[inventoryProductId] || 0;
-      const casesInStock = unitsPerCase > 0 ? Math.floor(inInventoryUnits / unitsPerCase) : 0;
-      const priorCases = priorMap[l.id]||0;
-      return {
-        line_id:l.id, product_id:l.product_id, name:l.products?.name||l.product_id,
-        inventory_product_id:inventoryProductId, inventory_product_name:inventoryProductName,
-        mapping_valid:l.products?.product_type==='individual'||comps.length===1,
-        cases_ordered:casesOrdered, cases_remaining:Math.max(0,casesOrdered-priorCases),
-        cases_in_stock:casesInStock, units_per_case:unitsPerCase,
-        cost_per_case:costPerCase, unit_cost:parseFloat(l.unit_cost)||0,
-        refund_cases:0, disposition:'never_received', net_unit_cost:0
-      };
-    });
-
-    renderRefundLines();
-    openM('m-refund');
-  } catch(e) {
-    hideL();
-    toast('Error loading purchase: '+e.message, 'err');
-  }
-}
+async function openRefundModal(...args) { return v23Block("openRefundModal is disabled until its accounting-safe workflow is certified."); }
 
 function renderRefundLines() {
   const el = document.getElementById('m-refund-lines');
@@ -5255,112 +4745,57 @@ function updateRefundTotal() {
   document.getElementById('refund-total').textContent = '-'+fmt(total);
 }
 
-async function saveRefund() {
-  const refundLines = _refundLines.filter(l => l.refund_cases > 0);
-  if(!refundLines.length){ toast('Enter a return quantity for at least one item','err'); return; }
-
-  const refundDate = document.getElementById('refund-date').value;
-  if(!refundDate){ toast('Select a refund date','err'); return; }
-
-  const notes = document.getElementById('refund-notes').value||'';
-  const supplierReference = document.getElementById('refund-reference').value||'';
-  const creditTotal = refundLines.reduce((s,l) => s + (l.refund_cases * l.cost_per_case), 0);
-
-  const btn = document.getElementById('refund-save-btn');
-  btn.disabled = true;
-  btn.textContent = 'Posting...';
-
-  try {
-    const tok = await getAuthToken();
-    const wh = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
-
-    const rpcBody={
-      p_original_purchase_id:_refundPurId,p_refund_date:refundDate,
-      p_supplier_reference:supplierReference,p_notes:notes,
-      p_idempotency_key:_refundIdempotencyKey,
-      p_lines:refundLines.map(l=>({
-        original_purchase_line_id:l.line_id,credited_pack_product_id:l.product_id,
-        inventory_product_id:l.disposition==='never_received'?null:l.inventory_product_id,
-        disposition:l.disposition,cases_credited:l.refund_cases,units_per_case:l.units_per_case,
-        credit_amount:Number((l.refund_cases*l.cost_per_case).toFixed(2)),net_unit_cost:l.net_unit_cost
-      }))
-    };
-    const rpcResp=await fetch(SURL+'/rest/v1/rpc/post_supplier_refund',{method:'POST',headers:wh,body:JSON.stringify(rpcBody)});
-    if(!rpcResp.ok){
-      let detail='Atomic refund failed';
-      try{const e=await rpcResp.json();detail+=' — '+(e.message||e.details||e.hint||JSON.stringify(e));}catch(ignore){}
-      throw new Error(detail);
-    }
-    const result=await rpcResp.json();
-    if(!result?.ok||!result?.refund_id) throw new Error('Database did not confirm the refund');
-
-    closeM('m-refund');
-    toast((result.duplicate?'Refund already posted — ':'Refund posted — ')+fmt(creditTotal)+' credit','ok');
-    await loadProds2();
-    renderProds();
-    loadPurHistory();
-
-  } catch(e) {
-    toast('Refund failed: '+e.message,'err');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '↩ Post Refund';
-  }
-}
-// ─── END CREDIT / REFUND ─────────────────────────────────────────────────────
+async function saveRefund(...args) { return v23Block("saveRefund is disabled until its accounting-safe workflow is certified."); }
 
 async function editPurchase(id) {
-  showL('Loading purchase...');
-  const tok = await getAuthToken();
-  const h = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
-  // Load header
-  const pr = await fetch(SURL+'/rest/v1/purchases?id=eq.'+id+'&select=*,suppliers(id,name)', {headers:h});
-  if(!pr.ok){hideL();toast('Could not load purchase','err');return;}
-  const p = (await pr.json())[0];
-  if(!p){hideL();toast('Purchase not found','err');return;}
-  // Load lines
-  const lr = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+id+'&select=*,products(id,name,units_per_case,product_type)', {headers:h});
-  const lines = lr.ok ? await lr.json() : [];
-  // Populate header fields
-  document.getElementById('pud').value = p.purchase_date || '';
-  document.getElementById('purcv').value = p.received_date || '';
-  document.getElementById('pui').value = p.invoice_number || '';
-  document.getElementById('pun').value = p.notes || '';
-  document.getElementById('push').value = p.shipping_cost || 0;
-  document.getElementById('putx').value = p.tax_amount || 0;
-  document.getElementById('putip').value = p.driver_tip || 0;
-  document.getElementById('pufee').value = p.delivery_fee || 0;
-  document.getElementById('pudis').value = p.discount_amount || 0;
-  document.getElementById('pustat').value = (p.status==='received') ? 'received' : 'ordered';
-  const supEl = document.getElementById('pus');
-  if(supEl && p.supplier_id) supEl.value = p.supplier_id;
-  // Populate purchase lines
-  PL = lines.map(l => {
-    const cachedProd = AP.find(x=>x.id===l.product_id||x.product_id===l.product_id);
-    const upc = (cachedProd?.product_type==='bulk'||cachedProd?.product_type==='variety') && cachedProd?._qty_per_pack>0
-      ? cachedProd._qty_per_pack
-      : (parseInt(cachedProd?.units_per_case)||1);
-    return {
-      product_id:    l.product_id,
-      name:          l.products?.name || '',
-      cases:         l.cases || 0,
-      cost_per_case: l.cost_per_case || 0,
-      units:         l.units_received,
-      unit_cost:     l.unit_cost,
-      total:         l.line_total,
-      discount_percent: parseFloat(l.discount_percent) || 0,
-      _upc:          upc
-    };
-  });
-  _editPurId = id;
-  renderPL();
-  updPT();
-  updPurSaveBtn();
-  hideL();
-  // Scroll to the purchase form
-  const formTop = document.getElementById('pud');
-  if(formTop) formTop.scrollIntoView({behavior:'smooth', block:'center'});
-  toast('Purchase loaded — make changes then click Update', 'ok');
+  if (!V23_ATOMIC_PURCHASE_RELEASE_ENABLED) return v23Block('Purchase editing is locked until release.');
+  if (!_v23ReadAuthorized || window._isReadOnly) return v23Block('Authorized admin access required.');
+  _v23EditExpected=null;
+  _v23PendingRequest=null;
+  showL('Loading protected purchase version...');
+  try {
+    const session=(await sb.auth.getSession())?.data?.session;
+    if(!session?.access_token) throw new Error('Session expired. Sign in again.');
+    const headers={apikey:SKEY,Authorization:'Bearer '+session.access_token};
+    const pr=await fetch(SURL+'/rest/v1/purchases?id=eq.'+encodeURIComponent(id)+'&select=*,suppliers(id,name)',{headers});
+    if(!pr.ok) throw new Error('Could not load purchase header.');
+    const rows=await pr.json(); const p=rows[0];
+    if(!p) throw new Error('Purchase was not found.');
+    if(!['draft','ordered'].includes(p.status)||p.received_date) throw new Error('Only unreceived Draft/Ordered purchases may be edited.');
+    const lr=await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+encodeURIComponent(id)+'&select=*,products(id,name,units_per_case,product_type)',{headers});
+    if(!lr.ok) throw new Error('Could not load existing purchase lines. No edit was opened.');
+    const loaded=await lr.json();
+    if(!loaded.length) throw new Error('Purchase lines missing; editing stopped.');
+    const {suppliers:ignoredSupplier,...rawHeader}=p;
+    const rawLines=loaded.map(({products:ignoredProduct,...row})=>row).sort((a,b)=>String(a.id).localeCompare(String(b.id)));
+    _v23EditExpected={id,header:rawHeader,lines:rawLines};
+    _editPurId=id;
+    document.getElementById('pud').value=p.purchase_date||'';
+    document.getElementById('pui').value=p.invoice_number||'';
+    document.getElementById('pun').value=p.notes||'';
+    document.getElementById('push').value=p.shipping_cost||0;
+    document.getElementById('putx').value=p.tax_amount||0;
+    document.getElementById('putip').value=p.driver_tip||0;
+    document.getElementById('pufee').value=p.delivery_fee||0;
+    document.getElementById('pudis').value=p.discount_amount||0;
+    document.getElementById('pustat').value=p.status;
+    document.getElementById('pus').value=p.supplier_id||'';
+    PL=loaded.map(l=>{
+      const prod=AP.find(x=>x.id===l.product_id||x.product_id===l.product_id);
+      const upc=(prod?.product_type==='bulk'||prod?.product_type==='variety')&&prod?._qty_per_pack>0
+        ? prod._qty_per_pack : (parseInt(prod?.units_per_case)||1);
+      return {id:l.id,product_id:l.product_id,name:l.products?.name||prod?.name||'',
+        cases:Number(l.cases),cost_per_case:Number(l.cost_per_case),units:Number(l.units_received),
+        unit_cost:Number(l.unit_cost),total:Number(l.line_total),
+        discount_percent:Number(l.discount_percent||0),_upc:upc};
+    });
+    renderPL();updPurSaveBtn();
+    document.getElementById('pud')?.scrollIntoView({behavior:'smooth',block:'center'});
+    toast('Draft/Ordered purchase loaded with protected before-image.','ok');
+  } catch(error) {
+    _editPurId=null;_v23EditExpected=null;
+    toast('Cannot edit: '+(error?.message||'Unknown error'),'err');
+  } finally {hideL();}
 }
 
 async function togglePurLines(id,btn){
@@ -5405,326 +4840,78 @@ function updPT(){
 }
 
 async function savePur() {
-  if(_roBlock('savePur'))return;
-  const status = document.getElementById('pustat').value;
-  const vl=PL.filter(l=>l.product_id&&l.units>0);
-  if(!vl.length){toast('Add at least one product line','err');return;}
-
-  // ── HARD BLOCK: run flag check before any DB work ────────────────────────
-  const flagCount = checkPurFlags();
-  if(flagCount > 0) {
-    // Collect all flagged line descriptions for the modal
-    const flagLines = PL.map((l,i) => {
-      const msgs = [];
-      if(l._needsWAC && !(l._startingWAC > 0)) msgs.push('Missing starting WAC — enter cost per unit in the amber box');
-      if(l._costFlag) msgs.push(l._costFlag);
-      if(msgs.length) return `<div style="margin-bottom:8px"><strong>${l.name||'Line '+(i+1)}</strong><br>${msgs.map(m=>'&bull; '+m).join('<br>')}</div>`;
-      return '';
-    }).filter(Boolean).join('');
-    toast('⛔ Fix ' + flagCount + ' issue' + (flagCount!==1?'s':'') + ' before saving — see red/amber lines above', 'err');
-    return;
-  }
-  // ── END HARD BLOCK ────────────────────────────────────────────────────────
-
-  // ── DUPLICATE INVOICE CHECK — must run BEFORE creating any DB records ──────
-  const invoiceNum = document.getElementById('pui').value?.trim();
-  if(invoiceNum && !_editPurId) {
-    showL('Checking for duplicate invoice...');
-    const tok0=await getAuthToken();
-    const dupChk = await fetch(
-      SURL+'/rest/v1/purchases?invoice_number=eq.'+encodeURIComponent(invoiceNum)+'&select=id,purchase_date,supplier_id&limit=1',
-      {headers:{'apikey':SKEY,'Authorization':'Bearer '+tok0}}
-    );
-    if(dupChk.ok) {
-      const dups = await dupChk.json();
-      if(dups.length > 0) {
-        const d = dups[0];
-        hideL();
-        const dupAnswer = await showImportDecision(
-          '⚠️ Duplicate Invoice Number',
-          `<div style="margin-bottom:12px;font-size:13px">Invoice <strong>"${invoiceNum}"</strong> was already imported on <strong>${fmtD(d.purchase_date)}</strong>.</div>
-          <div style="background:var(--red-light);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px;color:var(--red)">
-            <strong>Importing again will double-count inventory and costs.</strong>
-          </div>
-          <div style="font-size:12px;color:var(--gray-600)">Only proceed if this is genuinely a different order that happens to share the same invoice number.</div>`,
-          [
-            {label: '⛔ Cancel — this is a duplicate', value: 'cancel', style: ''},
-            {label: 'Continue anyway — different order', value: 'ok', style: 'btn-d'}
-          ]
-        );
-        if(dupAnswer !== 'ok') {
-          toast('Import cancelled \u2014 duplicate invoice number','warn');
-          return;
-        }
-      }
+  if (!V23_ATOMIC_PURCHASE_RELEASE_ENABLED) return v23Block('Atomic purchase pilot is locked until approved release.');
+  if (_roBlock('savePur') || !_v23ReadAuthorized || !CP?.is_active) return v23Block('Authorized admin access is required.');
+  if (_v23WriteBusy) return;
+  const status=document.getElementById('pustat').value;
+  if (!['draft','ordered'].includes(status)) return v23Block('Only Draft or Ordered purchases may be saved.');
+  if (_editPurId && (!_v23EditExpected || _v23EditExpected.id!==_editPurId)) return v23Block('Original purchase version missing. Reopen before editing.');
+  _v23WriteBusy=true;
+  try {
+    const session=(await sb.auth.getSession())?.data?.session;
+    if (!session?.access_token || session.user?.id!==CU?.id) throw new Error('You must sign in again before saving.');
+    if (!PL.length || PL.length>1000 || PL.some(l=>!l.product_id||Number(l.units)<=0)) throw new Error('Complete every product line before saving.');
+    const discount=v23Money(document.getElementById('pudis').value||0,'discount');
+    if(discount!==0 || PL.some(l=>Number(l.discount_percent||0)!==0)) throw new Error('Discounted purchases remain blocked until cost allocation is certified.');
+    const lines=PL.map(l=>{
+      const cases=Number(l.cases),units=Number(l.units);
+      if (!Number.isFinite(cases)||cases<=0||!Number.isInteger(units)||units<=0) throw new Error('Cases and received units must be valid positive numbers.');
+      const perCase=v23Money(l.cost_per_case,'case cost');
+      const total=Math.round(cases*perCase*100)/100;
+      const perUnit=Number((total/units).toFixed(4));
+      if(Math.abs(Number(l.total||0)-total)>0.011) throw new Error('Line total changed unexpectedly; review case price.');
+      return {...(l.id?{id:l.id}:{}),product_id:l.product_id,cases,cost_per_case:perCase,
+        units_received:units,unit_cost:perUnit,discount_percent:0,line_total:total};
+    });
+    const sub=v23Money(lines.reduce((sum,l)=>sum+l.line_total,0),'subtotal');
+    const ship=v23Money(document.getElementById('push').value||0,'shipping');
+    const tax=v23Money(document.getElementById('putx').value||0,'tax');
+    const tip=v23Money(document.getElementById('putip').value||0,'driver tip');
+    const delivery=v23Money(document.getElementById('pufee').value||0,'delivery fee');
+    const extra=v23Money(tip+delivery,'extra costs');
+    const header={supplier_id:document.getElementById('pus').value||null,
+      invoice_number:document.getElementById('pui').value.trim(),
+      purchase_date:document.getElementById('pud').value,status,
+      notes:document.getElementById('pun').value||null,
+      shipping_cost:ship,tax_amount:tax,driver_tip:tip,delivery_fee:delivery,extra_costs:extra,
+      discount_amount:0,subtotal_amount:sub,total_amount:v23Money(sub+ship+tax+extra,'total')};
+    if (!header.supplier_id||!header.purchase_date||!header.invoice_number||header.invoice_number.length>200) {
+      throw new Error('Supplier, invoice (up to 200 characters), and purchase date are required.');
     }
-  }
-  // ── END DUPLICATE INVOICE CHECK ───────────────────────────────────────────
-
-  showL(_editPurId?'Updating purchase...':'Saving purchase...');
-  const sub=vl.reduce((s,l)=>s+l.total,0);
-  const sh=parseFloat(document.getElementById('push').value)||0;
-  const tx=parseFloat(document.getElementById('putx').value)||0;
-  const tip=parseFloat(document.getElementById('putip').value)||0;
-  const fee=parseFloat(document.getElementById('pufee').value)||0;
-  const ex=tip+fee;
-  const dis=parseFloat(document.getElementById('pudis').value)||0;
-  const tok = await getAuthToken();
-  const wh = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
-  // B3: an existing received_date is authoritative — read it BEFORE building
-  // purBody so the edit reuses it. Overwriting is what moved 114 units into August.
-  // Aborts on a failed read: a network failure must not look like "no date yet".
-  let spRcvExisting = null;
-  let spStoredStatus = null;
-  if(_editPurId){
-    const rcvChk = await fetch(SURL+'/rest/v1/purchases?id=eq.'+_editPurId+'&select=received_date,status',{headers:wh});
-    if(!rcvChk.ok){hideL();toast('Could not read the existing received date — edit aborted. Try again.','err');return;}
-    const rcvRows = await rcvChk.json();
-    spRcvExisting = rcvRows[0]?.received_date || null;
-    spStoredStatus = rcvRows[0]?.status || null;
-  }
-  // ── LINE SNAPSHOT + DISCOUNT CARRY-FORWARD 2026-08-10 ─────────────────────
-  // Read the existing lines BEFORE any destructive work, for two reasons:
-  //   (1) restore them if the re-insert fails;
-  //   (2) carry discount_percent forward, which build 9,901 otherwise DROPS on
-  //       every edit. discount_percent exists in the table but appears ZERO
-  //       times in this file: editPurchase's PL mapping does not carry it and
-  //       the insert below never wrote it, so a delete-and-reinsert silently
-  //       reset it to the column default of 0.
-  // Columns are the full production set minus id/created_at (generated) and
-  // purchase_id (supplied by the caller). Nothing invented.
-  // A failed read aborts: deleting lines with no way back is the failure being
-  // repaired, and guessing at discounts would be worse than not saving.
-  let spLineSnapshot = null;
-  let spDiscByProduct = null;
-  if(_editPurId){
-    const lineSnapResp = await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+_editPurId+'&select=product_id,cases,cost_per_case,units_received,unit_cost,discount_percent,line_total',{headers:wh});
-    if(!lineSnapResp.ok){hideL();toast('Could not read the existing purchase lines — edit aborted so nothing is deleted without a way back. Try again.','err');return;}
-    spLineSnapshot = await lineSnapResp.json();
-    // Map product_id -> discount_percent so the rebuilt lines keep it.
-    // If one product appears on two lines with DIFFERENT non-zero discounts the
-    // mapping is ambiguous, and guessing would corrupt a real figure. Abort.
-    spDiscByProduct = {};
-    let spDiscAmbiguous = null;
-    for(const l of spLineSnapshot){
-      const dp = parseFloat(l.discount_percent)||0;
-      if(Object.prototype.hasOwnProperty.call(spDiscByProduct,l.product_id)){
-        if(spDiscByProduct[l.product_id] !== dp && (spDiscByProduct[l.product_id] || dp)) spDiscAmbiguous = l.product_id;
-      } else {
-        spDiscByProduct[l.product_id] = dp;
-      }
+    const editing=!!_editPurId;
+    const rpc=editing?'save_purchase_details_atomic':'create_purchase_draft_atomic';
+    const body=editing
+      ? {p_purchase_id:_editPurId,p_expected_purchase:_v23EditExpected.header,
+         p_expected_lines:_v23EditExpected.lines,p_purchase_patch:header,p_new_lines:lines}
+      : {p_header:header,p_lines:lines};
+    const fingerprint=rpc+':'+JSON.stringify(body);
+    if (!_v23PendingRequest || _v23PendingRequest.fingerprint!==fingerprint) {
+      _v23PendingRequest={fingerprint,id:v23Uuid()};
     }
-    if(spDiscAmbiguous){
-      hideL();
-      toast('\u26D4 This purchase has the same product on two lines with different discount percentages. Saving would have to guess which discount applies, so the edit was stopped. Nothing has been changed.','err');
-      return;
+    const requestBody={...body,p_request_id:_v23PendingRequest.id};
+    showL(editing?'Saving purchase edit atomically...':'Creating purchase atomically...');
+    const response=await fetch(SURL+'/rest/v1/rpc/'+rpc,{method:'POST',
+      headers:{apikey:SKEY,Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},
+      body:JSON.stringify(requestBody)});
+    if (!response.ok) {
+      let message='Atomic purchase save rejected ('+response.status+').';
+      try { const detail=await response.json(); message=detail.message||detail.details||message; }catch(e){}
+      throw new Error(message);
     }
+    const result=await response.json();
+    if (result?.ok!==true || !result.purchase_id) throw new Error('Save confirmation missing; do not create a new request. Retry unchanged.');
+    _v23PendingRequest=null;
+    _v23EditExpected=null;
+    toast(editing?'Purchase edited atomically. Inventory unchanged.':'Purchase saved atomically. Inventory unchanged.','ok');
+    clrPur();
+    try { await loadPurHistory(); }
+    catch(historyError) { console.warn('V23 saved successfully; history refresh pending',historyError?.message||historyError); }
+  } catch(err) {
+    console.warn('V23 atomic purchasing error',err?.message||err);
+    toast('Atomic save stopped — '+(err?.message||'Unknown error')+'. Existing accounting was not deliberately altered.','err');
+  } finally {
+    hideL(); _v23WriteBusy=false;updPurSaveBtn();
   }
-  // ── END LINE SNAPSHOT ─────────────────────────────────────────────────────
-
-  // B4: a date typed into the form is deliberate user intent and outranks the
-  // stored value. Blank field keeps B3's behaviour: reuse existing, else today.
-  const spRcvTyped = (document.getElementById('purcv')?.value || '').trim() || null;
-  const spRcvDate  = spRcvTyped || spRcvExisting || new Date().toISOString().slice(0,10);
-  const spRcvStamp = new Date(spRcvDate+'T12:00:00').toISOString();
-  const purBody={supplier_id:document.getElementById('pus').value||null,invoice_number:document.getElementById('pui').value||null,purchase_date:document.getElementById('pud').value,shipping_cost:sh,tax_amount:tx,driver_tip:tip,delivery_fee:fee,extra_costs:ex,discount_amount:dis,status:status==='ordered'?'draft':'received',received_date:status==='ordered'?(spRcvTyped||spRcvExisting):spRcvDate,notes:document.getElementById('pun').value||null,subtotal_amount:sub,total_amount:sub+sh+tx+ex-dis};
-  let purId;
-  let hadPriorTxns=false;
-  if(_editPurId) {
-    // Editing: reverse old inventory transactions and lines, then patch the header.
-    // Both DELETEs must succeed before we re-insert — checked explicitly to prevent double-posting.
-    // Did this purchase already post inventory? If so the edit must RESTORE it —
-    // the pre-count wall applies only to purchases that never posted.
-    const priorTxnResp=await fetch(SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&transaction_type=eq.purchase_receipt&reference_id=eq.'+_editPurId+'&select=id&limit=1',{headers:wh});
-    if(!priorTxnResp.ok){hideL();toast('Could not read existing inventory transactions — edit aborted. Try again.','err');return;}
-    hadPriorTxns=(await priorTxnResp.json()).length>0;
-    // ── RECEIVING IS THE ONLY DOOR ────────────────────────────────────────────
-    // Rod's rule, 2026-08-09: units enter inventory when they are checked in on
-    // the Receive screen, and anything not checked in is simply waiting. Editing
-    // a purchase is paperwork — supplier, invoice, dates, prices, tip — and must
-    // never move stock.
-    //
-    // What this replaces: the DELETE below ran unconditionally while the re-post
-    // is gated on status==='received', so saving an already-received purchase as
-    // anything else deleted its receipt rows and never rewrote them. Worse, the
-    // receipt rows ARE the only record of what arrived — the Receive screen
-    // derives "already posted" from them — so the delete erased the delivery
-    // itself, not just the stock. Confirmed live: Sam's 10446534297 lost 14
-    // receipt rows on 2026-08-09 and came back reading "0 of 52 cases". The
-    // Receive-screen repair then created 22 rows — restoring the 14 deleted AND
-    // correcting an 8-line under-post that predated the incident. 14 lost,
-    // 22 created; do not conflate them.
-    // Third instance of this class after F-066 and the unchecked POST at 9,864.
-    //
-    // So: if this purchase has already posted inventory, leave the ledger alone
-    // and keep the stored status. 'partial' survives an edit for the first time.
-    if(hadPriorTxns){
-      purBody.status = spStoredStatus || purBody.status;
-      purBody.received_date = spRcvTyped || spRcvExisting;
-    } else {
-      // Never posted — nothing to protect, original behaviour.
-      // Scoped to purchase_receipt: manual quantity_adjustment rows attached to this
-      // purchase (e.g. hand-entered return corrections) must survive an edit.
-      const delTxnResp=await fetch(SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&transaction_type=eq.purchase_receipt&reference_id=eq.'+_editPurId,{method:'DELETE',headers:wh});
-      if(!delTxnResp.ok&&delTxnResp.status!==404){hideL();toast('Could not reverse old inventory transactions — edit aborted to prevent double-counting. Try again.','err');return;}
-    }
-    // ── END RECEIVING IS THE ONLY DOOR ────────────────────────────────────────
-    // ORDERING FIX 2026-08-10: header PATCH runs BEFORE the line DELETE.
-    // Previously lines were deleted first, so a failed PATCH returned early and
-    // left the purchase with ZERO lines and no re-insert.
-    const patchResp=await fetch(SURL+'/rest/v1/purchases?id=eq.'+_editPurId,{method:'PATCH',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify(purBody)});
-    if(!patchResp.ok){hideL();toast('Error updating purchase','err');return;}
-    const delLinesResp=await fetch(SURL+'/rest/v1/purchase_lines?purchase_id=eq.'+_editPurId,{method:'DELETE',headers:wh});
-    if(!delLinesResp.ok&&delLinesResp.status!==404){hideL();toast('\u26D4 Your header changes WERE SAVED. The LINE changes were NOT saved ('+delLinesResp.status+') — this purchase still has its previous lines. Nothing was lost. Re-open it and make the line changes again.','err');return;}
-    purId=_editPurId;
-  } else {
-    const purResp=await fetch(SURL+'/rest/v1/purchases',{method:'POST',headers:{...wh,'Prefer':'return=representation'},body:JSON.stringify({...purBody,created_by:CU?.id})});
-    if(!purResp.ok){hideL();toast('Error saving purchase','err');return;}
-    const purArr=await purResp.json();
-    const pur=Array.isArray(purArr)?purArr[0]:purArr;
-    if(!pur?.id){hideL();toast('Error: could not get purchase ID','err');return;}
-    purId=pur.id;
-  }
-
-  // ── CHECKED LINE INSERT + DISCOUNT CARRY-FORWARD + RESTORE 2026-08-10 ─────
-  // Response is now checked. discount_percent is carried forward from the
-  // snapshot by product_id; a brand-new line has no prior value and the key is
-  // omitted so the column default applies. On a new purchase there is no
-  // snapshot and the field is never sent.
-  const lineRows = vl.map(l=>{
-    const row = {purchase_id:purId,product_id:l.product_id,cases:l.cases,cost_per_case:l.cost_per_case,units_received:l.units,unit_cost:l.unit_cost,line_total:l.total};
-    const lineDisc = parseFloat(l.discount_percent);
-    if(Number.isFinite(lineDisc) && lineDisc !== 0) row.discount_percent = lineDisc;
-    else if(spDiscByProduct && Object.prototype.hasOwnProperty.call(spDiscByProduct,l.product_id)) row.discount_percent = spDiscByProduct[l.product_id];
-    return row;
-  });
-  const lineInsResp = await fetch(SURL+'/rest/v1/purchase_lines', {
-    method:'POST',
-    headers:{...wh,'Prefer':'return=minimal'},
-    body:JSON.stringify(lineRows)
-  });
-  if(!lineInsResp.ok){
-    let insDetail=''; try{ insDetail=(await lineInsResp.text()||'').slice(0,200); }catch(e){}
-    if(_editPurId && spLineSnapshot && spLineSnapshot.length){
-      // Put the original lines back, every meaningful field included.
-      // Row ids and created_at are NOT preserved — these are new rows carrying
-      // the original values.
-      const restoreResp = await fetch(SURL+'/rest/v1/purchase_lines', {
-        method:'POST',
-        headers:{...wh,'Prefer':'return=minimal'},
-        body:JSON.stringify(spLineSnapshot.map(l=>({purchase_id:_editPurId,product_id:l.product_id,cases:l.cases,cost_per_case:l.cost_per_case,units_received:l.units_received,unit_cost:l.unit_cost,discount_percent:l.discount_percent,line_total:l.line_total})))
-      });
-      hideL();
-      if(restoreResp.ok){
-        toast('\u26D4 Could not save the new purchase lines ('+lineInsResp.status+'). The original '+spLineSnapshot.length+' line(s) have been restored and no line data was lost. Your header changes WERE saved. Re-open and try the line changes again. '+insDetail,'err');
-      } else {
-        toast('\u26D4 STOP. This purchase now has NO LINES. The new lines failed to save ('+lineInsResp.status+') AND restoring the original '+spLineSnapshot.length+' line(s) also failed ('+restoreResp.status+'). Receipt transactions and stock are UNCHANGED. DO NOT edit or re-save this purchase. Leave it exactly as it is. Write down the invoice number ('+(invoiceNum||'(none)')+') and the time ('+new Date().toLocaleString()+'). The surviving database state must be MEASURED before anything is rebuilt — do NOT re-enter lines from the paper invoice until that measurement is done and reconstruction is explicitly authorized. '+insDetail,'err');
-      }
-      loadPurHistory();
-      return;
-    }
-    hideL();
-    toast('\u26D4 Purchase header saved but its LINES WERE NOT SAVED ('+lineInsResp.status+'). No inventory was posted. Re-open this purchase and add the lines again. '+insDetail,'err');
-    loadPurHistory();
-    return;
-  }
-  // ── END CHECKED LINE INSERT ───────────────────────────────────────────────
-
-
-
-  const invNote = 'Invoice: '+(document.getElementById('pui').value||'—');
-  const invTxns = [];
-  const wacUpdates = [];
-
-  // ── PRE-COUNT WALL: SAVE & RECEIVE ──────────────────────────────────────────
-  // If the purchase date is before the last physical count, skip inventory txns.
-  // The count is the baseline — this purchase affects books/WAC only.
-  const purDateVal = document.getElementById('pud').value;
-  // B3: wall tests the RECEIPT date when one exists, else the purchase date.
-  // Deliberately NOT spRcvDate — that falls back to TODAY, which would make every
-  // new purchase look post-count and defeat the wall.
-  const purWallDate = spRcvTyped || spRcvExisting || purDateVal;
-  const lastCountVal = await getLastCountDate();
-  if(lastCountVal === COUNT_DATE_UNKNOWN && status === 'received'){
-    hideL();
-    const go = await showImportDecision('\u26A0 Count date unavailable',
-      '<div style="margin-bottom:12px">Vendentory could not read the date of your last physical count, so it cannot check whether these goods were already counted.</div>'+
-      '<div style="background:var(--gray-50);border-radius:8px;padding:10px 12px;font-size:12px;color:var(--gray-600)">If this delivery arrived <strong>after</strong> your last count, saving is safe. If it arrived <strong>before</strong> and was already counted, inventory will be double-counted.</div>',
-      [{label:'Cancel \u2014 check first',value:'no',style:''},{label:'Save anyway \u2014 it arrived after my last count',value:'yes',style:'btn-p'}]);
-    if(go!=='yes'){ toast('Save cancelled','warn'); return; }
-    showL('Saving purchase...');
-  }
-  const purIsPreCount = !!(status === 'received' && purWallDate && lastCountVal && lastCountVal !== COUNT_DATE_UNKNOWN && purWallDate < lastCountVal && !hadPriorTxns);
-  if(purIsPreCount){
-    toast('\u26A0 Effective date '+purWallDate+' is before your last count ('+lastCountVal+'). Saved for bookkeeping — inventory NOT adjusted (count is the baseline).','warn');
-  }
-  // ── END PRE-COUNT WALL ────────────────────────────────────────────────────────
-
-  // Only update inventory if status is 'received' AND not pre-count — not for ordered-only records
-  // hadPriorTxns: the receipt rows were left in place above, so rebuilding them
-  // here would double-post. Stock is whatever receiving recorded.
-  if(!hadPriorTxns && status === 'received' && !purIsPreCount) for(const l of vl) {
-    const prod = AP.find(p => p.id === l.product_id || p.product_id === l.product_id);
-    // Check for base product links (works for variety packs AND regular bulk products)
-    const compResp = await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+l.product_id+'&select=component_product_id,qty_per_pack',{headers:wh});
-    // A3: abort rather than post units to the pack record.
-    if(!compResp.ok){ hideL(); toast('\u26D4 Could not read component links for a line \u2014 save stopped so units are not posted to the wrong product. Try again.','err'); return; }
-    const comps = await compResp.json();
-    if(!comps.length && (prod?.product_type === 'bulk' || prod?.product_type === 'variety')) {
-      hideL();
-      toast('⛔ Bulk/variety product “'+(prod?.name||l.product_id)+'” has no component setup. Save stopped before inventory could post to the pack record. Link its base product(s) first.','err');
-      return;
-    }
-    if(comps.length) {
-      // l.units is already the individual unit count (cases × qty_per_pack entered by user).
-      // For bulk (1 component): all units go to the single component at l.unit_cost.
-      // For variety (multiple components): units split proportionally by qty_per_pack ratio;
-      // unit_cost is the same per individual item regardless of component flavor.
-      const totalItemsPerPack = comps.reduce((s,x)=>s+x.qty_per_pack,0);
-      for(const c of comps) {
-        const compUnits = totalItemsPerPack > 0
-          ? Math.round(l.units * (c.qty_per_pack / totalItemsPerPack))
-          : l.units;
-        const compUnitCost = l.unit_cost; // already per individual unit
-        invTxns.push({product_id:c.component_product_id,transaction_type:'purchase_receipt',transaction_date:spRcvStamp,quantity_change:compUnits,warehouse_quantity_change:compUnits,unit_cost:compUnitCost,reference_type:'purchase',reference_id:purId,notes:invNote+' (from bulk: '+(prod?.name||'')+')',created_by:CU?.id});
-        wacUpdates.push({product_id:c.component_product_id,units:compUnits,unit_cost:compUnitCost});
-      }
-    } else {
-      invTxns.push({product_id:l.product_id,transaction_type:'purchase_receipt',transaction_date:spRcvStamp,quantity_change:l.units,warehouse_quantity_change:l.units,unit_cost:l.unit_cost,reference_type:'purchase',reference_id:purId,notes:invNote,created_by:CU?.id});
-      wacUpdates.push({product_id:l.product_id,units:l.units,unit_cost:l.unit_cost});
-    }
-  } // end if(status==='received')
-  // Final guard: before inserting, verify no transactions already exist for this purchase.
-  // This is the last line of defence against double-posting if an edit DELETE failed silently.
-  if(invTxns.length) {
-    const existChk=await fetch(SURL+'/rest/v1/inventory_transactions?reference_type=eq.purchase&reference_id=eq.'+purId+'&select=id&limit=1',{headers:wh});
-    if(!existChk.ok){ hideL(); toast('\u26D4 Could not verify existing inventory for this purchase \u2014 save stopped so units are not double-posted. Try again.','err'); return; }
-    const existRows=await existChk.json();
-    if(existRows.length>0){
-      hideL();
-      toast('⚠ Inventory transactions already exist for this purchase — not re-posting to prevent double-counting. If this was an edit, go to Stock Control → Inventory Audit to check for duplicates.','err');
-      clrPur(); await loadProds2(); loadPurHistory();
-      return;
-    }
-    const postResp=await fetch(SURL+'/rest/v1/inventory_transactions',{method:'POST',headers:{...wh,'Prefer':'return=minimal'},body:JSON.stringify(invTxns)});
-    if(!postResp.ok){
-      let detail=''; try{ detail=(await postResp.text()||'').slice(0,200); }catch(e){}
-      hideL();
-      toast('\u26D4 Purchase header saved but INVENTORY WAS NOT POSTED ('+postResp.status+'). Stock is unchanged, and any prior transactions for this purchase were removed by the edit. Re-open this purchase and save again. '+detail,'err');
-      loadPurHistory();
-      return;
-    }
-  }
-
-  // Recalculate WAC from full purchase history for each affected product
-  const wacProductIds = [...new Set(wacUpdates.map(u => u.product_id))];
-  for(const pid of wacProductIds) {
-    await replayWAC(pid, wh);
-  }
-  hideL();
-  const wasEdit=!!_editPurId; _editPurId=null;
-  toast(wasEdit?(hadPriorTxns?'Purchase details updated — inventory unchanged. Use Receive Order to change what arrived.':'Purchase updated!'):status==='ordered'?'Order saved! Inventory will update when marked received.':'Purchase received! Inventory updated.','ok');
-  clrPur(); await loadProds2(); renderProds(); loadPurHistory();
 }
 
 // ─── INVENTORY AUDIT ─────────────────────────────────────────────────────────
@@ -5893,124 +5080,9 @@ WHERE id IN ('${deleteIds.join("','")}');`,
 // unit_cost <= 0 (bad data, opening-balance noise, etc.). Also captures
 // last_cost from the most recent valid receipt.
 // Called after every purchase receive so historical bad costs self-correct.
-async function replayWAC(productId, wh) {
-  try {
-    // Fetch every purchase_receipt for this product, oldest first
-    const r = await fetch(
-      SURL+'/rest/v1/inventory_transactions'
-        +'?product_id=eq.'+productId
-        +'&transaction_type=eq.purchase_receipt'
-        +'&select=quantity_change,unit_cost,transaction_date,created_at'
-        +'&order=transaction_date.asc,created_at.asc',
-      { headers: wh }
-    );
-    if(!r.ok) return;
-    const txns = await r.json();
+async function replayWAC(...args) { return v23Block("replayWAC is disabled until its accounting-safe workflow is certified."); }
 
-    // Filter to only valid, meaningful receipts
-    const valid = txns.filter(t => {
-      const qty = parseFloat(t.quantity_change);
-      const uc  = parseFloat(t.unit_cost);
-      return qty > 0 && uc > 0;
-    });
-
-    if(!valid.length) return; // no receipts yet — leave average_cost alone
-
-    // Replay running WAC
-    let runQty = 0, runWAC = 0;
-    let lastCost = 0;
-    for(const t of valid) {
-      const qty = parseFloat(t.quantity_change);
-      const uc  = parseFloat(t.unit_cost);
-      runWAC  = (runQty * runWAC + qty * uc) / (runQty + qty);
-      runQty += qty;
-      lastCost = uc;
-    }
-
-    // Round to 6 decimal places to keep DB tidy
-    const newWAC = Math.round(runWAC * 1000000) / 1000000;
-
-    await fetch(SURL+'/rest/v1/products?id=eq.'+productId, {
-      method: 'PATCH',
-      headers: { ...wh, 'Prefer': 'return=minimal' },
-      body: JSON.stringify({
-        average_cost: newWAC,
-        last_cost:    Math.round(lastCost * 1000000) / 1000000,
-        updated_at:   new Date().toISOString()
-      })
-    });
-  } catch(e) {
-    console.warn('replayWAC failed for '+productId, e);
-  }
-}
-// ─────────────────────────────────────────────────────────────────────────────
-
-// ─── RECALC ALL WAC (Settings button) ────────────────────────────────────────
-// Runs replayWAC across every active individual product. Bulk products are
-// skipped — their WAC is irrelevant (units_per_case=1, cost flows to individual).
-async function recalcAllWAC() {
-  const btn    = document.getElementById('wac-recalc-btn');
-  const status = document.getElementById('wac-recalc-status');
-
-  // Guard: don't double-run
-  if(btn.disabled) return;
-  btn.disabled = true;
-  btn.textContent = '⏳ Running…';
-  status.style.display = 'none';
-
-  // Only individual products have a meaningful WAC
-  const targets = AP.filter(p => p.product_type === 'individual' && p.is_active !== false);
-  if(!targets.length) {
-    status.style.background = 'var(--amber-light)';
-    status.style.color      = 'var(--amber)';
-    status.textContent      = 'No active individual products found.';
-    status.style.display    = 'block';
-    btn.disabled = false;
-    btn.textContent = '↻ Recalculate All WAC';
-    return;
-  }
-
-  const tok = await getAuthToken();
-  const wh  = {'apikey':SKEY,'Authorization':'Bearer '+tok,'Content-Type':'application/json'};
-
-  let done = 0, fixed = 0, errors = 0;
-  for(const p of targets) {
-    btn.textContent = `⏳ ${done+1} / ${targets.length}…`;
-    const oldWAC = parseFloat(p.average_cost) || 0;
-    try {
-      await replayWAC(p.id, wh);
-      // Check what replayWAC wrote back
-      const chk = await fetch(SURL+'/rest/v1/products?id=eq.'+p.id+'&select=average_cost', { headers: wh });
-      if(chk.ok) {
-        const rows = await chk.json();
-        const newWAC = parseFloat(rows[0]?.average_cost) || 0;
-        if(Math.abs(newWAC - oldWAC) > 0.0001) fixed++;
-      }
-    } catch(e) {
-      errors++;
-      console.warn('recalcAllWAC error on', p.name, e);
-    }
-    done++;
-  }
-
-  // Reload product cache so the UI shows updated costs immediately
-  await loadProds2();
-  renderProds();
-
-  // Show result
-  const hasErrors = errors > 0;
-  status.style.background = hasErrors ? 'var(--amber-light)' : 'var(--green-light)';
-  status.style.color      = hasErrors ? 'var(--amber)'       : 'var(--green)';
-  status.innerHTML = hasErrors
-    ? `⚠ Done with ${errors} error${errors!==1?'s':''}. ${fixed} product${fixed!==1?'s':''} updated, ${done-errors-fixed} already correct.`
-    : `✓ All ${done} products checked. ${fixed} WAC value${fixed!==1?'s':''} corrected${fixed===0?' — everything looks good!':'.'}`;
-  status.style.display = 'block';
-
-  btn.disabled    = false;
-  btn.textContent = '↻ Recalculate All WAC';
-  toast(fixed > 0 ? `WAC recalculated — ${fixed} product${fixed!==1?'s':''} corrected` : 'WAC check complete — all costs correct', 'ok');
-}
-// ─────────────────────────────────────────────────────────────────────────────
+async function recalcAllWAC(...args) { return v23Block("recalcAllWAC is disabled until its accounting-safe workflow is certified."); }
 
 async function srchAdj(){
   const q=document.getElementById('aps').value.toLowerCase();
