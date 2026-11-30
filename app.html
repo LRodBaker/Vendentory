@@ -1063,12 +1063,22 @@ let _editPurId = null;  // set when editing an existing purchase
 // V23 isolated production-source integration pilot. NOT DEPLOYED.
 // Founder must approve an exact release before this switch may be set true.
 const V23_ATOMIC_PURCHASE_RELEASE_ENABLED = false;
+// V24 isolated atomic individual-product editor. REVIEW ONLY; deployment and activation explicitly blocked.
+const V24_ATOMIC_PRODUCT_RELEASE_ENABLED = false;
+let _v24ProductExpected = null;
+let _v24ProductPending = null;
+let _v24ProductBusy = false;
 let _v23ReadAuthorized = false;
 let _v23EditExpected = null;
 let _v23PendingRequest = null;
 let _v23WriteBusy = false;
 const _v23NativeFetch = window.fetch.bind(window);
 function v23Block(message) { toast(message || 'This operation is held pending certified accounting recovery.', 'warn'); return; }
+function v24DirectProductWrite(path, method) {
+  if (method==='GET'||method==='HEAD'||method==='OPTIONS') return false;
+  // Disallow the old multi-step product and child write routes. All V24 writes must use one RPC.
+  return /^\/rest\/v1\/(products|product_aliases|product_barcodes|supplier_skus|product_components)$/.test(path);
+}
 function v23DirectPurchaseWrite(path, method, body, query) {
   if (method==='GET'||method==='HEAD'||method==='OPTIONS') return false;
   if (/^\/rest\/v1\/(purchases|purchase_lines|purchase_refunds|purchase_refund_lines)$/.test(path)) return true;
@@ -1089,7 +1099,7 @@ window.fetch = async function v23GuardedFetch(input, init={}) {
   if (rawUrl) {
     const uri=new URL(rawUrl,window.location.href);
     const method=String(init?.method||input?.method||'GET').toUpperCase();
-    if (uri.origin===new URL(SURL).origin && v23DirectPurchaseWrite(uri.pathname,method,init?.body,uri.searchParams)) {
+    if (uri.origin===new URL(SURL).origin && (v23DirectPurchaseWrite(uri.pathname,method,init?.body,uri.searchParams) || v24DirectProductWrite(uri.pathname,method))) {
       throw new Error('V23: direct multi-step purchase/inventory write is blocked; use atomic RPC');
     }
   }
@@ -1241,6 +1251,7 @@ function showLogin() { document.getElementById('ls').style.display='block'; docu
 function showApp() {
   if (!_v23ReadAuthorized) {showLogin();return;}
   v23ShowPurchaseControls();
+  v24ShowProductControls();
   // Guard: if the app div is already visible, don't re-run nav/loadAll
   // This prevents TOKEN_REFRESHED or duplicate SIGNED_IN from resetting the current page
   if(document.getElementById('app').style.display==='block') return;
@@ -2166,6 +2177,8 @@ function pdEditClicked() {
 }
 
 async function openAP() {
+  _v24ProductExpected=null;_v24ProductPending=null;
+  document.getElementById('plc').disabled=false;
   document.getElementById('mpt').textContent='Add product';
   document.getElementById('del-prod-btn').style.display='none';
   document.getElementById('peid').value='';
@@ -2222,6 +2235,7 @@ async function openAP() {
   // Ensure dropdowns reset to blank for a fresh Add
   const pcaEl=document.getElementById('pca'); if(pcaEl) pcaEl.value='';
   const psuEl=document.getElementById('psu'); if(psuEl) psuEl.value='';
+  v24ShowProductControls();
   openM('mprod');
 }
 
@@ -2230,6 +2244,10 @@ async function openEP(id) {
   // Use cached product data — avoids extra DB round trip on every edit click
   let p = AP.find(x => x.id === id || x.product_id === id) || null;
   if(!p){ toast('Product not found in cache — try refreshing the page','err'); return; }
+  if((p.product_type || (p.is_variety_pack?'variety':'individual'))==='individual' && !p.is_variety_pack){
+    await v24OpenIndividualForEdit(id);return;
+  }
+  v23Block('Bulk and variety product editing remains locked pending atomic component handling.');return;
   // Reload cats/sups only if not already loaded
   if(!AC.length) await loadCats();
   if(!AS2.length) await loadSups();
@@ -2362,6 +2380,101 @@ async function openEP(id) {
   openM('mprod');
 }
 
+// ─── V24 ATOMIC INDIVIDUAL PRODUCT REVIEW — LOCKED ─────────────────────────
+function v24ShowProductControls(){
+  const btn=document.querySelector('#mprod .btn-p');
+  if (!btn) return;
+  const approved=V24_ATOMIC_PRODUCT_RELEASE_ENABLED && _prodType==='individual' && _v23ReadAuthorized && !window._isReadOnly;
+  btn.disabled=!approved;
+  btn.title=approved?'Save individual product atomically':'V24 safe product save is locked in this review build';
+}
+async function v24Rpc(functionName, argumentsObject){
+  if(!_v23ReadAuthorized) throw new Error('Authenticated V20 access required');
+  const session=(await sb.auth.getSession())?.data?.session;
+  if(!session?.access_token || !session?.user?.id || session.user.id!==CU?.id) throw new Error('Valid signed-in session required');
+  const response=await fetch(SURL+'/rest/v1/rpc/'+functionName,{
+    method:'POST',headers:{'apikey':SKEY,'Authorization':'Bearer '+session.access_token,'Content-Type':'application/json'},
+    body:JSON.stringify(argumentsObject)
+  });
+  if(!response.ok){
+    let message='HTTP '+response.status;
+    try{ const obj=await response.json();message=obj.message||obj.details||message; }catch(e){}
+    throw new Error(message);
+  }
+  return await response.json();
+}
+async function v24OpenIndividualForEdit(id){
+  _v24ProductExpected=null;_v24ProductPending=null;
+  if(!V24_ATOMIC_PRODUCT_RELEASE_ENABLED){return v23Block('V24 product editing is locked pending production approval.');}
+  try {
+    const snapshot=await v24Rpc('read_product_edit_snapshot',{p_product_id:id});
+    const p=snapshot?.product;
+    if(!p || p.id!==id || (p.product_type && p.product_type!=='individual') || p.is_variety_pack) throw new Error('Product is not an eligible individual SKU');
+    await Promise.all([loadCats(),loadSups()]);
+    document.getElementById('mpt').textContent='Edit product';
+    document.getElementById('del-prod-btn').style.display='none';
+    document.getElementById('peid').value=id;
+    VP_LINES=[];BASE_LINES=[];SKU_LINES=(snapshot.supplier_skus||[]).map(x=>({db_id:x.id,bulk_barcode:x.bulk_barcode,units_per_case:x.units_per_case,supplier_id:x.supplier_id||'',description:x.description||''}));
+    ALT_BARCODES=(snapshot.barcodes||[]).map(x=>({db_id:x.id,barcode:x.barcode}));
+    ALIASES=(snapshot.aliases||[]).map(x=>({db_id:x.id,alias:x.alias}));
+    setProdType('individual');
+    const fields={pb:p.barcode||'',pn:p.name||'',pco:p.product_code||'',pbr:p.brand||'',psz:p.size_value??'',psu2:p.size_unit||'',pupc:p.units_per_case||1,prp:p.reorder_point??0,pou:p.order_up_to_level??0,plc:p.last_cost??0,psp:p.selling_price??0,pac:p.is_active?'true':'false',piurl:p.image_url||'',pca:p.category_id||'',psu:p.last_supplier_id||''};
+    for(const [key,value] of Object.entries(fields)){const el=document.getElementById(key);if(el)el.value=value;}
+    document.getElementById('plc').disabled=true;
+    document.getElementById('pIsVariety').checked=false;
+    _newImageDataUrl=null;
+    const pip=document.getElementById('pip'), pph=document.getElementById('pph');
+    if(pip&&pph){pip.src=p.image_url||'';pip.style.display=p.image_url?'block':'none';pph.style.display=p.image_url?'none':'block';}
+    renderAliases();renderAltBarcodes();renderSKULines();
+    _v24ProductExpected=snapshot;
+    v24ShowProductControls();
+    openM('mprod');
+  } catch(e){_v24ProductExpected=null;v23Block('Unable to open safe product edit: '+e.message);}
+}
+async function v24SaveProduct(){
+  if(!V24_ATOMIC_PRODUCT_RELEASE_ENABLED) return v23Block('V24 safe product saving remains locked until certified release.');
+  if(_v24ProductBusy || _roBlock('saveProd') || !_v23ReadAuthorized) return;
+  if(_prodType!=='individual') return v23Block('V24 currently saves individual SKUs only. Bulk and variety packs are held.');
+  const id=document.getElementById('peid').value||null;
+  if(id&&!_v24ProductExpected) return v23Block('Before-image missing. Reopen this product to prevent stale overwrites.');
+  const el=k=>document.getElementById(k);
+  const name=el('pn').value.trim();
+  if(!name) return v23Block('Product name is required');
+  let desired;
+  try {
+    const nonnegativeInt=(value,label)=>{const n=Number(value);if(!Number.isInteger(n)||n<0)throw new Error(label+' must be a nonnegative whole number');return n;};
+    const size=el('psz').value.trim();
+    const cost=id?Number(_v24ProductExpected.product.last_cost):v23Money(el('plc').value,'Initial last cost');
+    desired={
+      product:{name,barcode:el('pb').value.trim()||null,product_code:el('pco').value.trim()||null,brand:el('pbr').value.trim()||null,
+        category_id:el('pca').value||null,last_supplier_id:el('psu').value||null,
+        size_value:size?Number(size):null,size_unit:el('psu2').value||null,
+        units_per_case:nonnegativeInt(el('pupc').value,'Units per case'),reorder_point:nonnegativeInt(el('prp').value,'Reorder point'),order_up_to_level:nonnegativeInt(el('pou').value,'Order up to level'),
+        last_cost:cost,selling_price:v23Money(el('psp').value,'Selling price'),is_active:el('pac').value==='true',
+        product_type:'individual',is_variety_pack:false,
+        image_url:_newImageDataUrl!==null?_newImageDataUrl:(el('piurl').value||null)},
+      aliases:ALIASES.filter(x=>String(x.alias||'').trim()).map(x=>String(x.alias).trim()),
+      barcodes:ALT_BARCODES.filter(x=>String(x.barcode||'').trim()).map(x=>String(x.barcode).trim()),
+      supplier_skus:SKU_LINES.filter(x=>String(x.bulk_barcode||'').trim()).map(x=>({bulk_barcode:String(x.bulk_barcode).trim(),units_per_case:Number(x.units_per_case)||1,supplier_id:x.supplier_id||null,description:x.description||null}))
+    };
+    if(desired.product.units_per_case<1 || desired.product.size_value!==null && (!Number.isFinite(desired.product.size_value)||desired.product.size_value<=0)) throw new Error('Invalid size or units per case');
+  }catch(e){return v23Block('Product validation: '+e.message);}
+  const payload={p_product_id:id,p_expected:id?_v24ProductExpected:null,p_desired:desired};
+  const fingerprint=JSON.stringify(payload);
+  if(_v24ProductPending?.fingerprint!==fingerprint) _v24ProductPending={fingerprint,id:v23Uuid()};
+  _v24ProductBusy=true;
+  const btn=document.querySelector('#mprod .btn-p');if(btn){btn.disabled=true;btn.textContent='Saving atomically...';}
+  try {
+    const result=await v24Rpc('save_product_atomic',{p_request_id:_v24ProductPending.id,...payload});
+    if(!result?.ok||!result.product_id) throw new Error('Atomic save did not return a valid saved product');
+    _v24ProductPending=null;_v24ProductExpected=result.snapshot;
+    closeM('mprod');toast('Product saved atomically','ok');
+    try{await loadProds2();}catch(e){toast('Product saved; refresh the product list to see changes','warn');}
+  }catch(e){v23Block('Atomic product save failed: '+e.message);}
+  finally{_v24ProductBusy=false;if(btn)btn.textContent='Save product';v24ShowProductControls();}
+}
+// ─── END V24 LOCKED PRODUCT REVIEW ──────────────────────────────────────────
+
 let _newImageDataUrl = null;
 let _newProductId = null;
 
@@ -2440,6 +2553,7 @@ function setProdType(type) {
   document.getElementById('section-altbc').style.display   = type==='individual' ? 'block' : 'none';
   // Auto-add first component line for variety if empty
   if(type==='variety' && VP_LINES.length===0) addVPLine();
+  v24ShowProductControls();
 }
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -2798,473 +2912,12 @@ function renderAliases() {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function saveProd() {
-  if(_roBlock('saveProd'))return;
-  const nm=document.getElementById('pn').value.trim();
-  const errDiv=document.getElementById('mprod-err');
-  function showSaveErr(msg){ if(errDiv){errDiv.textContent=msg;errDiv.style.display='block';} toast(msg,'err'); }
-  function clearSaveErr(){ if(errDiv){errDiv.style.display='none';errDiv.textContent='';} }
-  if(!nm){ showSaveErr('Product name is required'); return; }
-  clearSaveErr();
-
-  // ── product_components validation ─────────────────────────────────────────
-  // For bulk products: every BASE_LINES entry must have a resolved product_id
-  // that (a) exists in AP and (b) is an individual product (not bulk/variety).
-  if(_prodType === 'bulk' && typeof BASE_LINES !== 'undefined' && BASE_LINES.length) {
-    for(let _vi=0; _vi<BASE_LINES.length; _vi++) {
-      const _bl = BASE_LINES[_vi];
-      if(_bl._mode === 'create') continue; // will be created — skip
-      if(!_bl.product_id) { showSaveErr('Base product row '+((_vi+1))+' has no product selected. Select a product or remove the row.'); return; }
-      const _blMatch = AP.find(p=>p.id===_bl.product_id||p.product_id===_bl.product_id);
-      if(!_blMatch) { showSaveErr('Base product row '+((_vi+1))+': product ID not found in product list. This may be a stale link — remove and re-add it.'); return; }
-      if(_blMatch.product_type && _blMatch.product_type !== 'individual') { showSaveErr('Base product "'+_blMatch.name+'" is type "'+_blMatch.product_type+'" — component links must point to individual products only.'); return; }
-    }
-  }
-  // For variety packs: every VP_LINES entry must have a component_product_id
-  // that (a) exists in AP and (b) is an individual product.
-  if((typeof VP_LINES !== 'undefined') && VP_LINES.length) {
-    for(let _vi=0; _vi<VP_LINES.length; _vi++) {
-      const _vl = VP_LINES[_vi];
-      if(_vl._mode === 'create') continue; // will be created — skip
-      if(!_vl.component_product_id) { showSaveErr('Variety component row '+((_vi+1))+' has no product selected. Select a product or remove the row.'); return; }
-      const _vlMatch = AP.find(p=>p.id===_vl.component_product_id||p.product_id===_vl.component_product_id);
-      if(!_vlMatch) { showSaveErr('Variety component row '+((_vi+1))+': product ID not found. This may be a stale link — remove and re-add it.'); return; }
-      if(_vlMatch.product_type && _vlMatch.product_type !== 'individual') { showSaveErr('Variety component "'+_vlMatch.name+'" is type "'+_vlMatch.product_type+'" — component links must point to individual products only.'); return; }
-    }
-  }
-  // ── supplier_skus validation ──────────────────────────────────────────────
-  // The SKU save DELETEs every supplier_skus row for this product (L2889) then
-  // re-inserts only rows with a non-blank barcode (L2900). A barcode-less row is
-  // therefore not merely skipped — if it already existed in the database it is
-  // destroyed, on a save the user sees succeed. units_per_case is not editable
-  // in this modal, so such a row can arrive purely from the DB and be lost on an
-  // unrelated edit. Validate BEFORE any write: block, name the row, delete nothing.
-  // An untouched blank row the user added and abandoned carries nothing, so it is
-  // dropped quietly here rather than nagging about it.
-  if(typeof SKU_LINES !== 'undefined' && SKU_LINES.length) {
-    for(let _si=0; _si<SKU_LINES.length; _si++) {
-      const _sk = SKU_LINES[_si];
-      if(_sk.bulk_barcode && _sk.bulk_barcode.trim()) continue;
-      const _skHasData = !!_sk.db_id
-        || (parseInt(_sk.units_per_case)||1) > 1
-        || !!(_sk.description && String(_sk.description).trim())
-        || !!_sk.supplier_id;
-      if(_skHasData) {
-        showSaveErr('Bulk barcode row '+(_si+1)+' has no barcode but has other data (units per case, supplier, or description). Saving now would delete it. Enter the case barcode, or click the ✕ to remove the row deliberately.');
-        return;
-      }
-    }
-    SKU_LINES = SKU_LINES.filter(s => s.bulk_barcode && s.bulk_barcode.trim());
-  }
-  // ─────────────────────────────────────────────────────────────────────────
-
-  const saveBtn=document.querySelector('#mprod .btn-p');
-  if(saveBtn){saveBtn.disabled=true;saveBtn.textContent='Saving...';}
-  // Hard 20s safety net — guarantees button resets even if an await never resolves
-  const _saveBtnTimer = setTimeout(()=>{
-    if(saveBtn&&saveBtn.disabled){saveBtn.disabled=false;saveBtn.textContent='Save product';showSaveErr('Save timed out — please try again');}
-  }, 20000);
-  try {
-    const eid=document.getElementById('peid').value;
-    const lastCost=parseFloat(document.getElementById('plc').value)||0;
-    const isVariety = document.getElementById('pIsVariety').checked;
-    const pl={
-      name:nm,
-      barcode:document.getElementById('pb').value||null,
-      product_code:document.getElementById('pco').value||null,
-      brand:document.getElementById('pbr').value||null,
-      category_id:document.getElementById('pca').value||null,
-      product_type:_prodType||null,
-      last_supplier_id:document.getElementById('psu').value||null,
-      size_value:parseFloat(document.getElementById('psz').value)||null,
-      size_unit:document.getElementById('psu2').value||null,
-      units_per_case:_prodType==='bulk' ? 1 : (parseInt(document.getElementById('pupc').value)||1),
-      reorder_point:parseInt(document.getElementById('prp').value)||0,
-      order_up_to_level:parseInt(document.getElementById('pou').value)||0,
-      last_cost:lastCost,
-      average_cost:lastCost,
-      selling_price:parseFloat(document.getElementById('psp').value)||0,
-      is_active:document.getElementById('pac').value==='true',
-      is_variety_pack:isVariety,
-      image_url: _newImageDataUrl !== null ? _newImageDataUrl : (document.getElementById('piurl').value||null),
-      updated_at:new Date().toISOString()
-    };
-
-    // Build fetch with 15s timeout
-    const ptok = await getAuthToken();
-    const controller = new AbortController();
-    const timer = setTimeout(()=>controller.abort(), 15000);
-    let resp;
-    try {
-      resp = await fetch(
-        SURL+'/rest/v1/products'+(eid?'?id=eq.'+eid:''),
-        {
-          method: eid ? 'PATCH' : 'POST',
-          headers:{
-            'apikey':SKEY,
-            'Authorization':'Bearer '+ptok,
-            'Content-Type':'application/json',
-            'Prefer': eid ? 'return=minimal' : 'return=representation'
-          },
-          body:JSON.stringify(pl),
-          signal: controller.signal
-        }
-      );
-    } catch(fetchErr) {
-      clearTimeout(timer);
-      showSaveErr(fetchErr.name==='AbortError' ? 'Save timed out — check your internet connection' : 'Network error: '+fetchErr.message);
-      return;
-    }
-    clearTimeout(timer);
-
-    if(!resp.ok){
-      const txt=await resp.text();
-      showSaveErr('Save failed (HTTP '+resp.status+'): '+txt);
-      return;
-    }
-
-    // For new products, grab the returned ID
-    let savedId = eid || null;
-    if(!eid) {
-      try {
-        const rows = await resp.json();
-        const row = Array.isArray(rows) ? rows[0] : rows;
-        if(row?.id) savedId = row.id;
-      } catch(e) {}
-    }
-
-    // Handle product_components based on type:
-    // - variety: delete old + insert new VP_LINES
-    // - bulk: delete old variety components (base links handled separately below)
-    // - individual: delete any stale components
-    if(savedId && (isVariety || _prodType === 'individual')) {
-      const ctok = await getAuthToken();
-      const ch = {'apikey':SKEY,'Authorization':'Bearer '+ctok};
-
-      // DELETE existing components (10s timeout)
-      const delCtrl = new AbortController();
-      const delTimer = setTimeout(()=>delCtrl.abort(), 10000);
-      try {
-        const delResp = await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+savedId, {method:'DELETE',headers:ch,signal:delCtrl.signal});
-        clearTimeout(delTimer);
-        if(!delResp.ok) { const t=await delResp.text(); showSaveErr('Component delete failed: '+t); return; }
-      } catch(e) {
-        clearTimeout(delTimer);
-        showSaveErr(e.name==='AbortError'?'Component delete timed out':'Component delete error: '+e.message);
-        return;
-      }
-
-      // INSERT new components for variety packs only (10s timeout)
-      if(isVariety) {
-        // First: create any new products from _mode==='create' lines
-        for(let i=0; i<VP_LINES.length; i++) {
-          const l = VP_LINES[i];
-          if(l._mode !== 'create') continue;
-          if(!l._new_name || !l._new_name.trim()) continue;
-          const newProdCtrl = new AbortController();
-          const newProdTimer = setTimeout(()=>newProdCtrl.abort(), 10000);
-          try {
-            const catId = document.getElementById('pca').value || null;
-            const newProdResp = await fetch(SURL+'/rest/v1/products', {
-              method:'POST',
-              headers:{...ch,'Content-Type':'application/json','Prefer':'return=representation'},
-              body:JSON.stringify({
-                name: l._new_name.trim(),
-                barcode: l._new_barcode.trim()||null,
-                product_type: 'individual',
-                is_active: true,
-                category_id: catId
-              }),
-              signal:newProdCtrl.signal
-            });
-            clearTimeout(newProdTimer);
-            if(!newProdResp.ok){ const t=await newProdResp.text(); showSaveErr('Create component failed: '+t); return; }
-            const newProds = await newProdResp.json();
-            if(newProds && newProds[0]) {
-              VP_LINES[i].component_product_id = newProds[0].id;
-              VP_LINES[i].name = newProds[0].name;
-            }
-          } catch(e) {
-            clearTimeout(newProdTimer);
-            showSaveErr(e.name==='AbortError'?'Create component timed out':'Create component error: '+e.message);
-            return;
-          }
-        }
-        // Now insert all component rows that have a valid product ID
-        const compRows = VP_LINES.filter(l=>l.component_product_id&&l.qty_per_pack>0)
-          .map(l=>({pack_product_id:savedId,component_product_id:l.component_product_id,qty_per_pack:l.qty_per_pack}));
-        if(compRows.length) {
-          const insCtrl = new AbortController();
-          const insTimer = setTimeout(()=>insCtrl.abort(), 10000);
-          try {
-            const insResp = await fetch(SURL+'/rest/v1/product_components',{method:'POST',headers:{...ch,'Content-Type':'application/json','Prefer':'return=minimal'},body:JSON.stringify(compRows),signal:insCtrl.signal});
-            clearTimeout(insTimer);
-            if(!insResp.ok) { const t=await insResp.text(); showSaveErr('Component save failed: '+t); return; }
-          } catch(e) {
-            clearTimeout(insTimer);
-            showSaveErr(e.name==='AbortError'?'Component save timed out':'Component save error: '+e.message);
-            return;
-          }
-        }
-      }
-    }
-
-    // Save supplier SKUs — delete all for this product then re-insert
-    if(savedId) {
-      const skuTok = await getAuthToken();
-      const skuH = {'apikey':SKEY,'Authorization':'Bearer '+skuTok,'Content-Type':'application/json'};
-      // DELETE existing SKUs for this product
-      const skuDelCtrl = new AbortController();
-      const skuDelTimer = setTimeout(()=>skuDelCtrl.abort(), 10000);
-      try {
-        const skuDelResp = await fetch(SURL+'/rest/v1/supplier_skus?product_id=eq.'+savedId,
-          {method:'DELETE',headers:skuH,signal:skuDelCtrl.signal});
-        clearTimeout(skuDelTimer);
-        if(!skuDelResp.ok){ const t=await skuDelResp.text(); showSaveErr('SKU delete failed: '+t); return; }
-      } catch(e) {
-        clearTimeout(skuDelTimer);
-        showSaveErr(e.name==='AbortError'?'SKU delete timed out':'SKU delete error: '+e.message);
-        return;
-      }
-      // INSERT current SKU lines (skip any with blank barcode)
-      const skuRows = SKU_LINES
-        .filter(s => s.bulk_barcode && s.bulk_barcode.trim())
-        .map(s => ({
-          product_id: savedId,
-          bulk_barcode: s.bulk_barcode.trim(),
-          units_per_case: parseInt(s.units_per_case)||1,
-          supplier_id: s.supplier_id||null,
-          description: s.description||null
-        }));
-      if(skuRows.length) {
-        const skuInsCtrl = new AbortController();
-        const skuInsTimer = setTimeout(()=>skuInsCtrl.abort(), 10000);
-        try {
-          const skuInsResp = await fetch(SURL+'/rest/v1/supplier_skus',
-            {method:'POST',headers:{...skuH,'Prefer':'return=minimal'},body:JSON.stringify(skuRows),signal:skuInsCtrl.signal});
-          clearTimeout(skuInsTimer);
-          if(!skuInsResp.ok){ const t=await skuInsResp.text(); showSaveErr('SKU save failed: '+t); return; }
-        } catch(e) {
-          clearTimeout(skuInsTimer);
-          showSaveErr(e.name==='AbortError'?'SKU save timed out':'SKU save error: '+e.message);
-          return;
-        }
-      }
-    }
-
-    // Save alternate barcodes — conflict check FIRST, then delete, then re-insert
-    if(savedId) {
-      const altTok = await getAuthToken();
-      const altH = {'apikey':SKEY,'Authorization':'Bearer '+altTok,'Content-Type':'application/json'};
-
-      // Step 1: Conflict check BEFORE touching the DB
-      const altToSave = ALT_BARCODES.filter(b => b.barcode && b.barcode.trim());
-      const conflicts = altToSave.map(b => {
-        const conflict = AP.find(p => p.barcode === b.barcode.trim() && p.id !== savedId && p.product_id !== savedId);
-        return conflict ? { barcode: b.barcode.trim(), name: conflict.name } : null;
-      }).filter(Boolean);
-      if(conflicts.length) {
-        showSaveErr('Barcode conflict: ' + conflicts.map(c=>
-          '"'+c.barcode+'" is already the primary barcode on "'+c.name+'" — remove it from that product first'
-        ).join(' | '));
-        return;
-      }
-
-      // Step 2: Delete existing alt barcodes for this product
-      const altDelCtrl = new AbortController();
-      const altDelTimer = setTimeout(()=>altDelCtrl.abort(), 10000);
-      try {
-        const altDelResp = await fetch(SURL+'/rest/v1/product_barcodes?product_id=eq.'+savedId,
-          {method:'DELETE',headers:altH,signal:altDelCtrl.signal});
-        clearTimeout(altDelTimer);
-        if(!altDelResp.ok){ const t=await altDelResp.text(); showSaveErr('Alt barcode delete failed: '+t); return; }
-      } catch(e) {
-        clearTimeout(altDelTimer);
-        showSaveErr(e.name==='AbortError'?'Alt barcode delete timed out':'Alt barcode delete error: '+e.message);
-        return;
-      }
-
-      // Step 3: Re-insert all current alt barcodes
-      const altRows = altToSave.map(b => ({ product_id:savedId, barcode:b.barcode.trim() }));
-      if(altRows.length) {
-        const altInsCtrl = new AbortController();
-        const altInsTimer = setTimeout(()=>altInsCtrl.abort(), 10000);
-        try {
-          const altInsResp = await fetch(SURL+'/rest/v1/product_barcodes',
-            {method:'POST',headers:{...altH,'Prefer':'return=minimal'},body:JSON.stringify(altRows),signal:altInsCtrl.signal});
-          clearTimeout(altInsTimer);
-          if(!altInsResp.ok){ const t=await altInsResp.text(); showSaveErr('Alt barcode save failed: '+t); return; }
-        } catch(e) {
-          clearTimeout(altInsTimer);
-          showSaveErr(e.name==='AbortError'?'Alt barcode save timed out':'Alt barcode save error: '+e.message);
-          return;
-        }
-      }
-    }
-
-    // Save VMS aliases — delete existing then re-insert
-    if(savedId) {
-      const aliasTok = await getAuthToken();
-      const aliasH = {'apikey':SKEY,'Authorization':'Bearer '+aliasTok,'Content-Type':'application/json'};
-      await fetch(SURL+'/rest/v1/product_aliases?product_id=eq.'+savedId, {method:'DELETE',headers:aliasH});
-      const aliasRows = ALIASES
-        .filter(a => a.alias && a.alias.trim())
-        .map(a => ({ product_id:savedId, alias:a.alias.trim() }));
-      if(aliasRows.length) {
-        const aliasInsResp = await fetch(SURL+'/rest/v1/product_aliases',
-          {method:'POST',headers:{...aliasH,'Prefer':'return=minimal'},body:JSON.stringify(aliasRows)});
-        if(!aliasInsResp.ok){ const t=await aliasInsResp.text(); showSaveErr('Alias save failed: '+t); return; }
-      }
-      // Refresh AP aliases for this product in memory
-      const apProd = AP.find(p=>p.id===savedId||p.product_id===savedId);
-      if(apProd) apProd._aliases = aliasRows.map(a=>a.alias.toLowerCase());
-    }
-
-    // Save base product links — delete existing then re-insert
-    // Only for bulk products (not variety packs, not individual)
-    if(savedId && _prodType === 'bulk') {
-      const bTok = await getAuthToken();
-      const bH = {'apikey':SKEY,'Authorization':'Bearer '+bTok,'Content-Type':'application/json'};
-
-      // First: create any new base products (_mode === 'create')
-      for(let li=0; li<BASE_LINES.length; li++) {
-        const bl = BASE_LINES[li];
-        if(bl._mode === 'create' && bl._new_name && bl._new_name.trim()) {
-          const newProd = {
-            name: bl._new_name.trim(),
-            barcode: bl._new_barcode ? bl._new_barcode.trim() : null,
-            is_active: true,
-            units_per_case: 1,
-            reorder_point: 0,
-            order_up_to_level: 0,
-            last_cost: 0,
-            average_cost: 0,
-            selling_price: parseFloat(document.getElementById('psp').value)||0,
-            updated_at: new Date().toISOString()
-          };
-          const newResp = await fetch(SURL+'/rest/v1/products',
-            {method:'POST',headers:{...bH,'Prefer':'return=representation'},body:JSON.stringify(newProd)});
-          if(newResp.ok) {
-            const newRows = await newResp.json();
-            const newRow = Array.isArray(newRows) ? newRows[0] : newRows;
-            if(newRow?.id) {
-              BASE_LINES[li].product_id = newRow.id;
-              BASE_LINES[li].name = newRow.name;
-              // Add to local cache
-              AP.push({...newProd,id:newRow.id,product_id:newRow.id,
-                category_name:'',on_hand_qty:0,stock_status:'OK',inventory_value:0});
-              AP.sort((a,b)=>a.name.localeCompare(b.name));
-            }
-          }
-        }
-      }
-
-      // A4: never delete links we failed to read. Without this the DELETE below
-      // succeeds and the re-insert has nothing to insert.
-      if(BASE_LINES_LOAD_FAILED){
-        showSaveErr('Base-product links could not be read when this product was opened, so they cannot be safely rewritten. Close the product, reopen it, and try again.');
-        return;
-      }
-
-      // Delete existing product_components for this product
-      const bDelCtrl = new AbortController();
-      const bDelTimer = setTimeout(()=>bDelCtrl.abort(), 10000);
-      try {
-        const bDelResp = await fetch(SURL+'/rest/v1/product_components?pack_product_id=eq.'+savedId,
-          {method:'DELETE',headers:bH,signal:bDelCtrl.signal});
-        clearTimeout(bDelTimer);
-        if(!bDelResp.ok){ const t=await bDelResp.text(); showSaveErr('Base product delete failed: '+t); return; }
-      } catch(e) {
-        clearTimeout(bDelTimer);
-        showSaveErr(e.name==='AbortError'?'Base product delete timed out':'Base product delete error: '+e.message);
-        return;
-      }
-
-      // Insert updated base product links
-      const baseRows = BASE_LINES
-        .filter(bl => bl.product_id)
-        .map(bl => ({
-          pack_product_id: savedId,
-          component_product_id: bl.product_id,
-          qty_per_pack: parseInt(bl.qty_per_case)||1
-        }));
-      if(baseRows.length) {
-        const bInsCtrl = new AbortController();
-        const bInsTimer = setTimeout(()=>bInsCtrl.abort(), 10000);
-        try {
-          const bInsResp = await fetch(SURL+'/rest/v1/product_components',
-            {method:'POST',headers:{...bH,'Prefer':'return=minimal'},body:JSON.stringify(baseRows),signal:bInsCtrl.signal});
-          clearTimeout(bInsTimer);
-          if(!bInsResp.ok){ const t=await bInsResp.text(); showSaveErr('Base product link save failed: '+t); return; }
-        } catch(e) {
-          clearTimeout(bInsTimer);
-          showSaveErr(e.name==='AbortError'?'Base product link timed out':'Base product link error: '+e.message);
-          return;
-        }
-      }
-    }
-
-    document.getElementById('mprod').style.display='none';
-    clearSaveErr();
-    toast(eid?'Product updated!':'Product added!','ok');
-
-    // Update local cache immediately — no DB reload needed
-    if(eid){
-      const idx=AP.findIndex(x=>x.product_id===eid||x.id===eid);
-      if(idx>=0){
-        AP[idx]={...AP[idx],...pl,id:eid,product_id:eid};
-        // Update _altBarcodes cache so scans work immediately without reload
-        AP[idx]._altBarcodes = ALT_BARCODES.filter(b=>b.barcode&&b.barcode.trim()).map(b=>b.barcode.trim());
-      }
-    } else if(savedId) {
-      // New product — add to cache so it appears without a reload
-      const cat=AC.find(c=>c.id===pl.category_id);
-      const sup=AS2.find(s=>s.id===pl.last_supplier_id);
-      AP.push({...pl,id:savedId,product_id:savedId,
-        category_name:cat?.name||'',
-        on_hand_qty:0,stock_status:'OK',inventory_value:0,
-        categories:{name:cat?.name||''},suppliers:{name:sup?.name||''}
-      });
-      AP.sort((a,b)=>a.name.localeCompare(b.name));
-    }
-    renderProds();
-
-    // ── LIVE CACHE REFRESH: _qty_per_pack ────────────────────────────────────
-    // Re-fetch product_components for the saved product and update the AP cache
-    // immediately — no page reload needed for the next purchase import to get
-    // the correct unit count for this bulk/variety product.
-    if(savedId && (_prodType === 'bulk' || _prodType === 'variety')) {
-      try {
-        const cTok = await getAuthToken();
-        const cResp = await fetch(
-          SURL+'/rest/v1/product_components?pack_product_id=eq.'+savedId+'&select=qty_per_pack',
-          {headers:{'apikey':SKEY,'Authorization':'Bearer '+cTok}}
-        );
-        if(cResp.ok) {
-          const comps = await cResp.json();
-          const totalQty = comps.reduce((s,c)=>s+(c.qty_per_pack||0),0);
-          const apProd = AP.find(x=>(x.id||x.product_id)===savedId);
-          if(apProd) apProd._qty_per_pack = totalQty;
-        }
-      } catch(e) { /* non-fatal — cache will correct on next full load */ }
-    }
-    // ── END LIVE CACHE REFRESH ───────────────────────────────────────────────
-
-    // For new bulk/variety products — offer to create & link the individual product(s)
-    if(savedId && (_prodType === 'bulk' || _prodType === 'variety')) {
-      await maybeOpenIndivSetup(savedId, _prodType, pl.name, pl.category_id);
-    }
-
-  } catch(e) {
-    showSaveErr('Unexpected error: '+e.message);
-  } finally {
-    clearTimeout(_saveBtnTimer);
-    if(saveBtn){saveBtn.disabled=false;saveBtn.textContent='Save product';}
-  }
-}
+// V24 replaces legacy multi-step saving entirely. No old direct INSERT/PATCH/DELETE calls remain in this button handler.
+async function saveProd(){return v24SaveProduct();}
 
 // ── DELETE PRODUCT ──────────────────────────────────────────────────────────
 async function deleteProd() {
+  return v23Block('V24: delete and deactivate remain locked until separately certified.');
   if(_roBlock('deleteProd'))return;
   const eid = document.getElementById('peid').value;
   if(!eid) return;
